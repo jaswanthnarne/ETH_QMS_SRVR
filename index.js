@@ -517,6 +517,7 @@ app.use('/api/coding-arena', require('./routes/codingArenaRoutes'));
 app.use('/api/blogs', require('./routes/blogRoutes'));
 app.use('/api/language-description', require('./routes/languageDescriptionRoutes'));
 app.use('/api/algoplay', require('./routes/algoPlayRoutes'));
+app.use('/api/mentra', require('./routes/mentraRoutes'));
 
 app.get('/', (req, res) => {
     res.send('QMS API is running...');
