@@ -7,6 +7,7 @@ const {
     getTrainers, createTrainer, updateTrainer, deleteTrainer, uploadTrainerPdf, downloadTrainerPdf,
     createExam, getExams, getExamById, updateExam, publishExam, unpublishExam, parseDocument, getAllotments, deleteExam,
     getDashboardStats, bulkImportQuestions, parseQuestionsExcel, cloneExam, getAdminTrainingLogs,
+    downloadCodingExcelTemplate, parseCodingExcelImport,
     getAdminUsers, createAdminUser, updateAdminUser, deleteAdminUser
 } = require('../controllers/adminController');
 const { getBatches, getBatchById, createBatchAdmin, getBatchesByCourse, updateBatch, deleteBatch } = require('../controllers/batchController');
@@ -104,6 +105,8 @@ router.post('/trainers/:id/pdf', authorize(...ALL_ADMINS), upload.single('pdf'),
 router.delete('/trainers/:id', authorize('super_admin', 'ops_admin'), deleteTrainer);
 
 // Exams (Shared with trainers)
+router.get('/exams/coding-template', authorize(...ALL_ADMINS, 'trainer'), downloadCodingExcelTemplate);
+router.post('/exams/coding-import/parse', authorize(...ALL_ADMINS, 'trainer'), upload.single('file'), parseCodingExcelImport);
 router.get('/exams', authorize(...ALL_ADMINS, 'trainer'), getExams);
 router.get('/exams/:id', authorize(...ALL_ADMINS, 'trainer'), getExamById);
 router.post('/exams', authorize(...ALL_ADMINS, 'trainer'), createExam);

@@ -17,6 +17,7 @@ const pdfParse = require('pdf-parse');
 const bcrypt = require('bcryptjs');
 const ExcelJS = require('exceljs');
 const { logAudit } = require('../utils/auditHelper');
+const { normalizeCodingDetails, SUPPORTED_LANGUAGES, DEFAULT_STARTER_CODES } = require('../utils/codeExecutor');
 const cloudinary = require('cloudinary').v2;
 
 const checkCollegeScope = (user, collegeId) => {
@@ -956,7 +957,8 @@ exports.createExam = async (req, res) => {
                     order: index,
                     sectionIndex: q.sectionIndex || 0,
                     correctAnswerText,
-                    options: { choices }
+                    options: { choices },
+                    ...(qType === 'coding' ? { codingDetails: normalizeCodingDetails(q.codingDetails) } : {})
                 };
             });
 
@@ -994,7 +996,7 @@ exports.getExamById = async (req, res) => {
     try {
         const exam = await Exam.findById(req.params.id);
         if (!exam) return res.status(404).json({ success: false, error: 'Exam not found' });
-        const questions = await Question.find({ examId: exam._id });
+        const questions = await Question.find({ examId: exam._id }).sort({ order: 1 });
         res.json({ success: true, data: { exam, questions } });
     } catch (error) {
         res.status(500).json({ success: false, error: error.message });
@@ -1100,7 +1102,8 @@ exports.updateExam = async (req, res) => {
                     order: index,
                     sectionIndex: q.sectionIndex || 0,
                     correctAnswerText,
-                    options: { choices }
+                    options: { choices },
+                    ...(qType === 'coding' ? { codingDetails: normalizeCodingDetails(q.codingDetails) } : {})
                 };
 
                 if (q._id && existingIds.includes(q._id.toString())) {
@@ -2195,5 +2198,350 @@ exports.deleteAdminUser = async (req, res) => {
         res.json({ success: true, message: 'User account deleted successfully' });
     } catch (error) {
         res.status(500).json({ success: false, error: error.message });
+    }
+};
+
+/* ─────────────────── Coding Questions Excel Template & Import ─────────────────── */
+exports.downloadCodingExcelTemplate = async (req, res) => {
+    try {
+        const workbook = new ExcelJS.Workbook();
+        workbook.creator = 'Ethnotech Academy Exam Studio';
+        workbook.created = new Date();
+
+        // SHEET 1: Coding Questions
+        const qSheet = workbook.addWorksheet('Coding Questions', {
+            views: [{ state: 'frozen', ySplit: 1 }]
+        });
+        qSheet.columns = [
+            { header: 'Question #', key: 'qNum', width: 12 },
+            { header: 'Question Title', key: 'title', width: 28 },
+            { header: 'Description', key: 'description', width: 48 },
+            { header: 'Constraints', key: 'constraints', width: 28 },
+            { header: 'Input Format', key: 'inputFormat', width: 30 },
+            { header: 'Output Format', key: 'outputFormat', width: 30 },
+            { header: 'Example', key: 'example', width: 36 },
+            { header: 'Explanation', key: 'explanation', width: 42 },
+            { header: 'Marks', key: 'marks', width: 10 },
+            { header: 'Difficulty', key: 'difficulty', width: 12 },
+            { header: 'Language Mode (all / specific)', key: 'languageMode', width: 24 },
+            { header: 'Allowed Languages (comma-separated)', key: 'allowedLanguages', width: 32 },
+            { header: 'Default Language', key: 'defaultLanguage', width: 16 },
+            { header: 'Sample Code (Python)', key: 'sample_python', width: 34 },
+            { header: 'Correct Code (Python)', key: 'correct_python', width: 34 },
+            { header: 'Sample Code (JavaScript)', key: 'sample_javascript', width: 34 },
+            { header: 'Correct Code (JavaScript)', key: 'correct_javascript', width: 34 },
+            { header: 'Sample Code (Java)', key: 'sample_java', width: 34 },
+            { header: 'Correct Code (Java)', key: 'correct_java', width: 34 },
+            { header: 'Sample Code (C++)', key: 'sample_cpp', width: 34 },
+            { header: 'Correct Code (C++)', key: 'correct_cpp', width: 34 },
+            { header: 'Sample Code (C)', key: 'sample_c', width: 34 },
+            { header: 'Correct Code (C)', key: 'correct_c', width: 34 }
+        ];
+
+        const qHeader = qSheet.getRow(1);
+        qHeader.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+        qHeader.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF3D7690' } };
+        qHeader.alignment = { vertical: 'middle', wrapText: true };
+        qHeader.height = 28;
+
+        qSheet.addRow({
+            qNum: 1,
+            title: 'Sum of Two Numbers',
+            description: 'Read two space-separated integers A and B from standard input and print their sum (A + B).',
+            constraints: '-10^9 <= A, B <= 10^9',
+            inputFormat: 'A single line containing two space-separated integers A and B.',
+            outputFormat: 'A single integer representing A + B.',
+            example: 'Input:\n12 8\n\nOutput:\n20',
+            explanation: 'Parse both integers using 64-bit integer types where needed (Java/C/C++) and output their sum.',
+            marks: 10,
+            difficulty: 'easy',
+            languageMode: 'all',
+            allowedLanguages: 'python, javascript, java, cpp, c',
+            defaultLanguage: 'python',
+            sample_python: 'a, b = map(int, input().split())\n# Write your solution here\n',
+            correct_python: 'a, b = map(int, input().split())\nprint(a + b)\n',
+            sample_javascript: "const fs = require('fs');\nconst [a, b] = fs.readFileSync(0, 'utf8').trim().split(/\\s+/).map(Number);\n// Write your solution here\n",
+            correct_javascript: "const fs = require('fs');\nconst [a, b] = fs.readFileSync(0, 'utf8').trim().split(/\\s+/).map(Number);\nconsole.log(a + b);\n",
+            sample_java: 'import java.util.*;\npublic class Main {\n    public static void main(String[] args) {\n        Scanner sc = new Scanner(System.in);\n        long a = sc.nextLong(), b = sc.nextLong();\n        // Write your solution here\n    }\n}\n',
+            correct_java: 'import java.util.*;\npublic class Main {\n    public static void main(String[] args) {\n        Scanner sc = new Scanner(System.in);\n        long a = sc.nextLong(), b = sc.nextLong();\n        System.out.println(a + b);\n    }\n}\n',
+            sample_cpp: '#include <iostream>\nusing namespace std;\nint main() {\n    long long a, b;\n    cin >> a >> b;\n    // Write your solution here\n    return 0;\n}\n',
+            correct_cpp: '#include <iostream>\nusing namespace std;\nint main() {\n    long long a, b;\n    if (cin >> a >> b) cout << (a + b) << "\\n";\n    return 0;\n}\n',
+            sample_c: '#include <stdio.h>\nint main() {\n    long long a, b;\n    scanf("%lld %lld", &a, &b);\n    // Write your solution here\n    return 0;\n}\n',
+            correct_c: '#include <stdio.h>\nint main() {\n    long long a, b;\n    if (scanf("%lld %lld", &a, &b) == 2) printf("%lld\\n", a + b);\n    return 0;\n}\n'
+        });
+
+        qSheet.addRow({
+            qNum: 2,
+            title: 'Reverse a String',
+            description: 'Given a single-line string S from standard input, print the string reversed.',
+            constraints: '1 <= length(S) <= 10^5',
+            inputFormat: 'A single line containing string S.',
+            outputFormat: 'The reversed string.',
+            example: 'Input:\nethnotech\n\nOutput:\nhcetonhte',
+            explanation: 'Use slicing s[::-1] in Python or two-pointer reversal in O(N) time.',
+            marks: 15,
+            difficulty: 'easy',
+            languageMode: 'specific',
+            allowedLanguages: 'python, javascript',
+            defaultLanguage: 'python',
+            sample_python: 's = input().strip()\n# Print the reversed string\n',
+            correct_python: 's = input().strip()\nprint(s[::-1])\n',
+            sample_javascript: "const fs = require('fs');\nconst s = fs.readFileSync(0, 'utf8').trim();\n// Print the reversed string\n",
+            correct_javascript: "const fs = require('fs');\nconst s = fs.readFileSync(0, 'utf8').trim();\nconsole.log(s.split('').reverse().join(''));\n"
+        });
+
+        // SHEET 2: Test Cases (Public & Private)
+        const tcSheet = workbook.addWorksheet('Test Cases', {
+            views: [{ state: 'frozen', ySplit: 1 }]
+        });
+        tcSheet.columns = [
+            { header: 'Question #', key: 'qNum', width: 12 },
+            { header: 'Visibility (Public / Private)', key: 'visibility', width: 24 },
+            { header: 'Input (stdin)', key: 'input', width: 32 },
+            { header: 'Expected Output (stdout)', key: 'expectedOutput', width: 32 },
+            { header: 'Explanation (Optional)', key: 'explanation', width: 38 }
+        ];
+        const tcHeader = tcSheet.getRow(1);
+        tcHeader.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+        tcHeader.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF5899B5' } };
+        tcHeader.height = 26;
+
+        [
+            { qNum: 1, visibility: 'Public', input: '12 8', expectedOutput: '20', explanation: '12 + 8 = 20' },
+            { qNum: 1, visibility: 'Public', input: '-5 15', expectedOutput: '10', explanation: 'Handles negative numbers cleanly' },
+            { qNum: 1, visibility: 'Private', input: '100000 250000', expectedOutput: '350000', explanation: 'Larger positive integers' },
+            { qNum: 1, visibility: 'Private', input: '0 0', expectedOutput: '0', explanation: 'Zero edge case' },
+            { qNum: 2, visibility: 'Public', input: 'ethnotech', expectedOutput: 'hcetonhte', explanation: 'Basic string reversal' },
+            { qNum: 2, visibility: 'Private', input: 'racecar', expectedOutput: 'racecar', explanation: 'Palindrome stays identical' },
+            { qNum: 2, visibility: 'Private', input: 'Code2026', expectedOutput: '6202edoC', explanation: 'Alphanumeric mixed case' }
+        ].forEach((row) => tcSheet.addRow(row));
+
+        // SHEET 3: Template Guide
+        const guideSheet = workbook.addWorksheet('Template Guide');
+        guideSheet.columns = [
+            { header: 'Field / Sheet', key: 'field', width: 30 },
+            { header: 'Instructions', key: 'info', width: 85 }
+        ];
+        const gHeader = guideSheet.getRow(1);
+        gHeader.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+        gHeader.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E293B' } };
+        [
+            ['Sheet 1: Coding Questions', 'Each row defines one coding problem. Give each row a unique Question # (1, 2, 3...) to link its Test Cases in Sheet 2.'],
+            ['Language Mode', 'Use "all" to allow all 5 languages (python, javascript, java, cpp, c) OR "specific" to allow only the languages listed in Allowed Languages.'],
+            ['Allowed Languages', 'Comma-separated language IDs from: python, javascript, java, cpp, c'],
+            ['Sample Code vs Correct Code', 'Sample Code is the starter boilerplate shown to students. Correct Code is your hidden reference solution used to verify test cases and for post-exam review.'],
+            ['Sheet 2: Test Cases', 'Add as many rows per Question # as needed. Set Visibility to "Public" (visible & runnable during exam) or "Private" (hidden & graded server-side on submit).']
+        ].forEach(([field, info]) => guideSheet.addRow({ field, info }));
+
+        res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+        res.setHeader('Content-Disposition', 'attachment; filename="coding_questions_template.xlsx"');
+        await workbook.xlsx.write(res);
+        res.end();
+    } catch (error) {
+        console.error('downloadCodingExcelTemplate error:', error);
+        res.status(500).json({ success: false, error: 'Failed to generate coding Excel template' });
+    }
+};
+
+exports.parseCodingExcelImport = async (req, res) => {
+    try {
+        if (!req.file) {
+            return res.status(400).json({ success: false, error: 'Please upload an .xlsx Excel file.' });
+        }
+
+        const workbook = new ExcelJS.Workbook();
+        await workbook.xlsx.load(req.file.buffer);
+
+        const qSheet =
+            workbook.getWorksheet('Coding Questions') ||
+            workbook.worksheets[0];
+        if (!qSheet) {
+            return res.status(400).json({ success: false, error: 'Excel file has no worksheets.' });
+        }
+
+        const tcSheet =
+            workbook.getWorksheet('Test Cases') ||
+            workbook.worksheets.find((ws) => /test/i.test(ws.name));
+
+        const cellText = (val) => {
+            if (val === null || val === undefined) return '';
+            if (typeof val === 'object') {
+                if (Array.isArray(val.richText)) return val.richText.map((r) => r.text).join('');
+                if (val.result !== undefined) return String(val.result);
+                if (val.text !== undefined) return String(val.text);
+            }
+            return String(val);
+        };
+
+        // Parse header map for Sheet 1
+        const headerRow = qSheet.getRow(1);
+        const colIdx = {};
+        headerRow.eachCell((cell, colNumber) => {
+            const norm = cellText(cell.value).toLowerCase().replace(/[^a-z0-9+]+/g, ' ').trim();
+            colIdx[norm] = colNumber;
+        });
+
+        const getCol = (row, patterns, fallbackIdx) => {
+            for (const pat of patterns) {
+                const matchKey = Object.keys(colIdx).find((k) => k === pat || k.includes(pat));
+                if (matchKey) return cellText(row.getCell(colIdx[matchKey]).value);
+            }
+            return fallbackIdx ? cellText(row.getCell(fallbackIdx).value) : '';
+        };
+
+        // Parse Sheet 2 Test Cases grouped by Question #
+        const testCaseMap = new Map();
+        if (tcSheet) {
+            const tcHeaders = {};
+            tcSheet.getRow(1).eachCell((cell, colNumber) => {
+                const norm = cellText(cell.value).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+                tcHeaders[norm] = colNumber;
+            });
+            const getTcCell = (row, pats, fallback) => {
+                for (const p of pats) {
+                    const k = Object.keys(tcHeaders).find((x) => x === p || x.includes(p));
+                    if (k) return cellText(row.getCell(tcHeaders[k]).value);
+                }
+                return fallback ? cellText(row.getCell(fallback).value) : '';
+            };
+
+            tcSheet.eachRow((row, rowNumber) => {
+                if (rowNumber === 1) return;
+                const qNumKey = getTcCell(row, ['question', 'qnum', 'id'], 1).trim();
+                const visRaw = getTcCell(row, ['visibility', 'type', 'hidden'], 2).trim().toLowerCase();
+                const input = getTcCell(row, ['input', 'stdin'], 3);
+                const expectedOutput = getTcCell(row, ['expected', 'output', 'stdout'], 4);
+                const explanation = getTcCell(row, ['explanation', 'note'], 5).trim();
+
+                if (!qNumKey && !input.trim() && !expectedOutput.trim()) return;
+                const isHidden = visRaw.includes('priv') || visRaw.includes('hid') || visRaw === 'true';
+                const list = testCaseMap.get(qNumKey) || [];
+                list.push({ input, expectedOutput, isHidden, explanation });
+                testCaseMap.set(qNumKey, list);
+            });
+        }
+
+        const parsedQuestions = [];
+        const warnings = [];
+
+        qSheet.eachRow((row, rowNumber) => {
+            if (rowNumber === 1) return;
+            const qNumKey = getCol(row, ['question #', 'qnum', 'q#', 'sno'], 1).trim() || String(rowNumber - 1);
+            const title = getCol(row, ['question title', 'title'], 2).trim();
+            const description = getCol(row, ['description', 'problem statement', 'statement'], 3).trim();
+            if (!title && !description) return;
+
+            const constraints = getCol(row, ['constraints'], 4).trim();
+            const inputFormat = getCol(row, ['input format'], 5).trim();
+            const outputFormat = getCol(row, ['output format'], 6).trim();
+            const example = getCol(row, ['example'], 7).trim();
+            const explanation = getCol(row, ['explanation'], 8).trim();
+            const marks = Math.max(1, parseInt(getCol(row, ['marks', 'points'], 9), 10) || 10);
+            const diffRaw = getCol(row, ['difficulty'], 10).trim().toLowerCase();
+            const difficulty = ['easy', 'medium', 'hard'].includes(diffRaw) ? diffRaw : 'medium';
+
+            const modeRaw = getCol(row, ['language mode', 'mode'], 11).trim().toLowerCase();
+            const languageMode = modeRaw === 'specific' ? 'specific' : 'all';
+
+            const allowedRaw = getCol(row, ['allowed languages', 'languages'], 12);
+            const parsedAllowed = allowedRaw
+                .split(/[,;/|]+/)
+                .map((s) => s.trim().toLowerCase().replace('c++', 'cpp').replace('python3', 'python').replace('js', 'javascript'))
+                .filter((l, i, arr) => SUPPORTED_LANGUAGES.includes(l) && arr.indexOf(l) === i);
+
+            const allowedLanguages =
+                languageMode === 'specific' && parsedAllowed.length > 0
+                    ? parsedAllowed
+                    : [...SUPPORTED_LANGUAGES];
+
+            const defRaw = getCol(row, ['default language'], 13)
+                .trim()
+                .toLowerCase()
+                .replace('c++', 'cpp')
+                .replace('python3', 'python')
+                .replace('js', 'javascript');
+            const defaultLanguage = allowedLanguages.includes(defRaw) ? defRaw : allowedLanguages[0];
+
+            const starterCodes = { ...DEFAULT_STARTER_CODES };
+            const solutionCodes = {};
+            const langCols = [
+                ['python', ['sample code python', 'starter python'], ['correct code python', 'solution python'], 14, 15],
+                ['javascript', ['sample code javascript', 'starter javascript'], ['correct code javascript', 'solution javascript'], 16, 17],
+                ['java', ['sample code java', 'starter java'], ['correct code java', 'solution java'], 18, 19],
+                ['cpp', ['sample code c++', 'sample code cpp', 'starter c++'], ['correct code c++', 'correct code cpp', 'solution c++'], 20, 21],
+                ['c', ['sample code c', 'starter c'], ['correct code c', 'solution c'], 22, 23]
+            ];
+
+            for (const [langId, samplePats, correctPats, sIdx, cIdx] of langCols) {
+                const sCode = getCol(row, samplePats, sIdx);
+                const cCode = getCol(row, correctPats, cIdx);
+                if (sCode && sCode.trim()) starterCodes[langId] = sCode;
+                if (cCode && cCode.trim()) solutionCodes[langId] = cCode;
+            }
+
+            const linkedCases = testCaseMap.get(qNumKey) || [];
+            if (linkedCases.length === 0) {
+                warnings.push(`Row ${rowNumber} ("${title || description.slice(0, 28)}"): No test cases found in Sheet 2 for Question #${qNumKey}.`);
+            }
+
+            parsedQuestions.push({
+                id: Date.now() + Math.random() + rowNumber,
+                type: 'coding',
+                text: description || title,
+                options: [],
+                correctAnswer: '',
+                correctAnswers: [],
+                marks,
+                difficulty,
+                sectionIndex: 0,
+                codingDetails: normalizeCodingDetails({
+                    title: title || `Coding Problem ${parsedQuestions.length + 1}`,
+                    languageMode,
+                    allowedLanguages,
+                    defaultLanguage,
+                    constraints,
+                    inputFormat,
+                    outputFormat,
+                    example,
+                    explanation,
+                    starterCodes,
+                    solutionCodes,
+                    testCases:
+                        linkedCases.length > 0
+                            ? linkedCases
+                            : [{ input: '', expectedOutput: '', isHidden: false }]
+                })
+            });
+        });
+
+        if (parsedQuestions.length === 0) {
+            return res.status(400).json({
+                success: false,
+                error: 'No valid coding questions found in Sheet 1 ("Coding Questions").'
+            });
+        }
+
+        const totalPublic = parsedQuestions.reduce(
+            (sum, q) => sum + (q.codingDetails.testCases || []).filter((t) => !t.isHidden).length,
+            0
+        );
+        const totalPrivate = parsedQuestions.reduce(
+            (sum, q) => sum + (q.codingDetails.testCases || []).filter((t) => t.isHidden).length,
+            0
+        );
+
+        res.json({
+            success: true,
+            data: parsedQuestions,
+            summary: {
+                imported: parsedQuestions.length,
+                totalPublic,
+                totalPrivate
+            },
+            warnings
+        });
+    } catch (error) {
+        console.error('parseCodingExcelImport error:', error);
+        res.status(500).json({ success: false, error: error.message || 'Failed to parse coding Excel file' });
     }
 };

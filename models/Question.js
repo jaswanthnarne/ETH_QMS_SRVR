@@ -44,9 +44,32 @@ const questionSchema = new mongoose.Schema({
         default: 0
     },
     codingDetails: {
-        language: { type: String, default: 'javascript' },
-        initialCode: String,
-        testCases: [{ input: String, expectedOutput: String, isHidden: { type: Boolean, default: false } }]
+        title: { type: String, default: '' },
+        languageMode: {
+            type: String,
+            enum: ['all', 'specific'],
+            default: 'all'
+        },
+        allowedLanguages: {
+            type: [String],
+            default: ['python', 'javascript', 'java', 'cpp', 'c']
+        },
+        defaultLanguage: { type: String, default: 'python' },
+        language: { type: String, default: 'python' },
+        constraints: { type: String, default: '' },
+        inputFormat: { type: String, default: '' },
+        outputFormat: { type: String, default: '' },
+        example: { type: String, default: '' },
+        explanation: { type: String, default: '' },
+        starterCodes: { type: mongoose.Schema.Types.Mixed, default: {} },
+        solutionCodes: { type: mongoose.Schema.Types.Mixed, default: {} },
+        initialCode: { type: String, default: '' },
+        testCases: [{
+            input: { type: String, default: '' },
+            expectedOutput: { type: String, default: '' },
+            isHidden: { type: Boolean, default: false },
+            explanation: { type: String, default: '' }
+        }]
     },
     imageUrl: String,
     metadata: {

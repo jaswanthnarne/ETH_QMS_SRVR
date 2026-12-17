@@ -11,7 +11,8 @@ const {
     updateViolations,
     pollExamSessionState,
     sendChatMessage,
-    sendBroadcast
+    sendBroadcast,
+    runExamCodingQuestion
 } = require('../controllers/examController');
 const { generateCertificate } = require('../utils/certificateGenerator');
 const StudentAttempt = require('../models/StudentAttempt');
@@ -22,6 +23,7 @@ const College = require('../models/College');
 router.get('/settings/:key', getExamSettingsByKey);
 router.get('/details/:key', getExamByEntryKey);
 router.post('/submit', submitExamAttempt);
+router.post('/run-code', runExamCodingQuestion);
 router.post('/validate-key', validateExamKey);
 router.post('/start-attempt', startAttempt);
 router.post('/update-progress', updateProgress);

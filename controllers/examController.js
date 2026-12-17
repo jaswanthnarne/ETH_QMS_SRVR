@@ -7,6 +7,57 @@ const Batch = require('../models/Batch');
 const crypto = require('crypto');
 const mongoose = require('mongoose');
 const nodemailer = require('nodemailer');
+const {
+    evaluateCodingSubmission,
+    normalizeCodingDetails,
+    SUPPORTED_LANGUAGES
+} = require('../utils/codeExecutor');
+
+const sanitizeCodingDetailsForStudent = (q) => {
+    if (!q || q.type !== 'coding') return undefined;
+    const norm = normalizeCodingDetails(q.codingDetails || {});
+    const allCases = Array.isArray(norm.testCases) ? norm.testCases : [];
+    const sampleTestCases = allCases
+        .filter((tc) => !tc.isHidden)
+        .map((tc) => ({ input: tc.input, expectedOutput: tc.expectedOutput, explanation: tc.explanation || '' }));
+    const hiddenTestCaseCount = allCases.filter((tc) => tc.isHidden).length;
+    return {
+        title: norm.title,
+        languageMode: norm.languageMode,
+        allowedLanguages: norm.allowedLanguages,
+        defaultLanguage: norm.defaultLanguage,
+        language: norm.defaultLanguage,
+        constraints: norm.constraints,
+        inputFormat: norm.inputFormat,
+        outputFormat: norm.outputFormat,
+        example: norm.example,
+        starterCodes: norm.starterCodes,
+        initialCode: norm.initialCode,
+        sampleTestCases,
+        hiddenTestCaseCount,
+        totalTestCaseCount: allCases.length
+    };
+};
+
+const parseCodingAnswerPayload = (ans, fallbackLang = 'python') => {
+    const raw = Array.isArray(ans) ? ans[0] : ans;
+    if (!raw || typeof raw !== 'string') return { language: fallbackLang, code: '' };
+    const trimmed = raw.trim();
+    if (trimmed.startsWith('{')) {
+        try {
+            const parsed = JSON.parse(trimmed);
+            if (parsed && typeof parsed === 'object' && ('code' in parsed || 'language' in parsed)) {
+                return {
+                    language: String(parsed.language || fallbackLang).toLowerCase().trim(),
+                    code: typeof parsed.code === 'string' ? parsed.code : ''
+                };
+            }
+        } catch {
+            // fall through as raw source code
+        }
+    }
+    return { language: fallbackLang, code: raw };
+};
 
 
 const checkAndAutoEndSession = async (sessionId, io) => {
@@ -145,6 +196,15 @@ exports.getExamByEntryKey = async (req, res) => {
                     isCorrect: studentAnswer?.isCorrect || false,
                     marksObtained: studentAnswer?.marksObtained || 0,
                     timeSpent: studentAnswer?.timeSpent || 0,
+                    codingEvaluation: studentAnswer?.codingEvaluation || undefined,
+                    codingMeta: q.type === 'coding' ? {
+                        title: q.codingDetails?.title || '',
+                        explanation: q.codingDetails?.explanation || '',
+                        referenceSolution:
+                            q.codingDetails?.solutionCodes?.[studentAnswer?.codingEvaluation?.language || q.codingDetails?.defaultLanguage || 'python'] ||
+                            Object.values(q.codingDetails?.solutionCodes || {}).find(Boolean) ||
+                            ''
+                    } : undefined
                 };
             });
             return res.json({
@@ -196,10 +256,7 @@ exports.getExamByEntryKey = async (req, res) => {
             points: q.points,
             sectionIndex: q.sectionIndex || 0,
             options: q.options?.choices?.map(c => c.text) || [],
-            codingDetails: q.type === 'coding' ? {
-                language: q.codingDetails?.language,
-                initialCode: q.codingDetails?.initialCode
-            } : undefined
+            codingDetails: sanitizeCodingDetailsForStudent(q)
         }));
 
         res.json({
@@ -500,10 +557,7 @@ exports.startAttempt = async (req, res) => {
                 points: q.points,
                 sectionIndex: q.sectionIndex || 0,
                 options: q.options?.choices?.map(c => c.text) || [],
-                codingDetails: q.type === 'coding' ? {
-                    language: q.codingDetails?.language,
-                    initialCode: q.codingDetails?.initialCode
-                } : undefined
+                codingDetails: sanitizeCodingDetailsForStudent(q)
             }));
         }
 
@@ -644,58 +698,118 @@ exports.submitExamAttempt = async (req, res) => {
         const negValue = attempt.examId?.settings?.negativeMarkValue || 0;
 
         const processedQuestionIds = new Set();
-        attempt.answers.forEach(a => {
+        for (const a of attempt.answers) {
             const qIdStr = a.questionId.toString();
-            if (processedQuestionIds.has(qIdStr)) return;
+            if (processedQuestionIds.has(qIdStr)) continue;
             processedQuestionIds.add(qIdStr);
 
             const question = questions.find(q => q._id.toString() === qIdStr);
-            if (question) {
-                if (a.isSkipped) {
+            if (!question) continue;
+
+            if (a.isSkipped) {
+                a.isCorrect = false;
+                a.marksObtained = 0;
+                continue;
+            }
+
+            const ans = a.answer;
+            const hasAnswered = ans !== undefined && ans !== null && ans !== '' && (!Array.isArray(ans) || ans.filter(v => v !== null && v !== undefined && v !== '').length > 0);
+
+            if (question.type === 'coding') {
+                const normCoding = normalizeCodingDetails(question.codingDetails || {});
+                const { language, code } = parseCodingAnswerPayload(ans, normCoding.defaultLanguage);
+                const maxPoints = question.points || 1;
+
+                if (!code || !code.trim()) {
                     a.isCorrect = false;
                     a.marksObtained = 0;
-                    return;
-                }
-                let isCorrect = false;
-                const ans = a.answer;
-
-                if (ans !== undefined && ans !== null && ans !== '' && (!Array.isArray(ans) || ans.filter(v => v !== null && v !== undefined && v !== '').length > 0)) {
-                    if (question.type === 'single_correct' || question.type === 'true_false' || question.type === 'mcq') {
-                        const correctChoice = question.options?.choices?.find(c => c.isCorrect);
-                        const ansStr = Array.isArray(ans) ? ans[0] : ans;
-                        if (correctChoice) isCorrect = String(ansStr).trim().toLowerCase() === String(correctChoice.text).trim().toLowerCase();
-                    } else if (question.type === 'multiple_correct' || question.type === 'multiple') {
-                        const correctChoices = question.options?.choices?.filter(c => c.isCorrect).map(c => String(c.text).trim().toLowerCase()) || [];
-                        const ansArr = Array.isArray(ans) ? ans.map(x => String(x).trim().toLowerCase()) : [String(ans).trim().toLowerCase()];
-                        if (correctChoices.length === ansArr.length && correctChoices.length > 0) {
-                            isCorrect = correctChoices.every(c => ansArr.includes(c));
-                        }
-                    } else if (question.type === 'fill_blank' || question.type === 'fill_blanks') {
-                        const ansStr = Array.isArray(ans) ? ans[0] : ans;
-                        if (question.correctAnswerText) isCorrect = String(ansStr).trim().toLowerCase() === String(question.correctAnswerText).trim().toLowerCase();
-                    } else if (question.type === 'numeric') {
-                        const ansStr = Array.isArray(ans) ? ans[0] : ans;
-                        const parsedAns = parseFloat(ansStr);
-                        const parsedCorrect = parseFloat(question.correctAnswerText);
-                        isCorrect = (!isNaN(parsedAns) && !isNaN(parsedCorrect) && parsedAns === parsedCorrect);
-                    }
+                    a.codingEvaluation = {
+                        language,
+                        passedCount: 0,
+                        totalCount: normCoding.testCases.length,
+                        status: 'Not Attempted'
+                    };
+                    continue;
                 }
 
-                a.isCorrect = isCorrect;
-                if (isCorrect) {
-                    a.marksObtained = question.points || 1;
-                    totalScore += question.points || 1;
+                if (!normCoding.allowedLanguages.includes(language)) {
+                    a.isCorrect = false;
+                    a.marksObtained = 0;
+                    a.codingEvaluation = {
+                        language,
+                        passedCount: 0,
+                        totalCount: normCoding.testCases.length,
+                        status: 'Disallowed Language'
+                    };
+                    continue;
+                }
+
+                if (normCoding.testCases.length > 0) {
+                    const evalRes = await evaluateCodingSubmission(language, code, normCoding.testCases);
+                    const ratio = evalRes.totalCount > 0 ? evalRes.passedCount / evalRes.totalCount : 0;
+                    const earned = Math.round(ratio * maxPoints * 100) / 100;
+                    a.isCorrect = evalRes.totalCount > 0 && evalRes.passedCount === evalRes.totalCount;
+                    a.marksObtained = earned;
+                    a.codingEvaluation = {
+                        language,
+                        passedCount: evalRes.passedCount,
+                        totalCount: evalRes.totalCount,
+                        status: evalRes.status
+                    };
+                    totalScore += earned;
                 } else {
-                    const hasAnswered = ans !== undefined && ans !== null && ans !== '' && (!Array.isArray(ans) || ans.filter(v => v !== null && v !== undefined && v !== '').length > 0);
-                    if (enableNeg && hasAnswered) {
-                        a.marksObtained = -negValue;
-                        totalScore -= negValue;
-                    } else {
-                        a.marksObtained = 0;
+                    // No test cases configured — run smoke check so non-crashing code gets evaluated cleanly
+                    const evalRes = await evaluateCodingSubmission(language, code, []);
+                    const ok = evalRes.status === 'Accepted';
+                    a.isCorrect = ok;
+                    a.marksObtained = ok ? maxPoints : 0;
+                    a.codingEvaluation = {
+                        language,
+                        passedCount: ok ? 1 : 0,
+                        totalCount: 1,
+                        status: evalRes.status
+                    };
+                    totalScore += a.marksObtained;
+                }
+                continue;
+            }
+
+            let isCorrect = false;
+            if (hasAnswered) {
+                if (question.type === 'single_correct' || question.type === 'true_false' || question.type === 'mcq') {
+                    const correctChoice = question.options?.choices?.find(c => c.isCorrect);
+                    const ansStr = Array.isArray(ans) ? ans[0] : ans;
+                    if (correctChoice) isCorrect = String(ansStr).trim().toLowerCase() === String(correctChoice.text).trim().toLowerCase();
+                } else if (question.type === 'multiple_correct' || question.type === 'multiple') {
+                    const correctChoices = question.options?.choices?.filter(c => c.isCorrect).map(c => String(c.text).trim().toLowerCase()) || [];
+                    const ansArr = Array.isArray(ans) ? ans.map(x => String(x).trim().toLowerCase()) : [String(ans).trim().toLowerCase()];
+                    if (correctChoices.length === ansArr.length && correctChoices.length > 0) {
+                        isCorrect = correctChoices.every(c => ansArr.includes(c));
                     }
+                } else if (question.type === 'fill_blank' || question.type === 'fill_blanks') {
+                    const ansStr = Array.isArray(ans) ? ans[0] : ans;
+                    if (question.correctAnswerText) isCorrect = String(ansStr).trim().toLowerCase() === String(question.correctAnswerText).trim().toLowerCase();
+                } else if (question.type === 'numeric') {
+                    const ansStr = Array.isArray(ans) ? ans[0] : ans;
+                    const parsedAns = parseFloat(ansStr);
+                    const parsedCorrect = parseFloat(question.correctAnswerText);
+                    isCorrect = (!isNaN(parsedAns) && !isNaN(parsedCorrect) && parsedAns === parsedCorrect);
                 }
             }
-        });
+
+            a.isCorrect = isCorrect;
+            if (isCorrect) {
+                a.marksObtained = question.points || 1;
+                totalScore += question.points || 1;
+            } else {
+                if (enableNeg && hasAnswered) {
+                    a.marksObtained = -negValue;
+                    totalScore -= negValue;
+                } else {
+                    a.marksObtained = 0;
+                }
+            }
+        }
 
         attempt.totalScore = Math.max(0, totalScore);
         const maxScore = attempt.examId.totalMarks || questions.reduce((acc, q) => acc + q.points, 0) || 1;
@@ -864,6 +978,15 @@ exports.submitExamAttempt = async (req, res) => {
                 isCorrect: studentAnswer?.isCorrect || false,
                 marksObtained: studentAnswer?.marksObtained || 0,
                 timeSpent: studentAnswer?.timeSpent || 0,
+                codingEvaluation: studentAnswer?.codingEvaluation || undefined,
+                codingMeta: q.type === 'coding' ? {
+                    title: q.codingDetails?.title || '',
+                    explanation: q.codingDetails?.explanation || '',
+                    referenceSolution:
+                        q.codingDetails?.solutionCodes?.[studentAnswer?.codingEvaluation?.language || q.codingDetails?.defaultLanguage || 'python'] ||
+                        Object.values(q.codingDetails?.solutionCodes || {}).find(Boolean) ||
+                        ''
+                } : undefined
             };
         });
 
@@ -881,6 +1004,68 @@ exports.submitExamAttempt = async (req, res) => {
         });
     } catch (error) {
         res.status(500).json({ success: false, error: error.message });
+    }
+};
+
+exports.runExamCodingQuestion = async (req, res) => {
+    try {
+        const { questionId, language, code, customInput, testCases: rawTestCases } = req.body || {};
+        const lang = String(language || '').toLowerCase().trim();
+
+        if (!SUPPORTED_LANGUAGES.includes(lang)) {
+            return res.status(400).json({
+                success: false,
+                error: `Unsupported language "${language}". Allowed: ${SUPPORTED_LANGUAGES.join(', ')}`
+            });
+        }
+
+        if (!code || !String(code).trim()) {
+            return res.status(400).json({ success: false, error: 'Source code cannot be empty.' });
+        }
+
+        let casesToRun = [];
+
+        if (questionId && mongoose.Types.ObjectId.isValid(questionId)) {
+            const question = await Question.findById(questionId).lean();
+            if (!question || question.type !== 'coding') {
+                return res.status(404).json({ success: false, error: 'Coding question not found.' });
+            }
+
+            const norm = normalizeCodingDetails(question.codingDetails || {});
+            if (!norm.allowedLanguages.includes(lang)) {
+                return res.status(403).json({
+                    success: false,
+                    error: `Language "${lang}" is not permitted for this coding question. Allowed: ${norm.allowedLanguages.join(', ')}`
+                });
+            }
+
+            if (customInput !== undefined && customInput !== null) {
+                casesToRun = [{ input: String(customInput), expectedOutput: null, isHidden: false }];
+            } else {
+                // Only run VISIBLE sample test cases during exam — hidden test cases stay strictly server-side until submit
+                casesToRun = norm.testCases
+                    .filter((tc) => !tc.isHidden)
+                    .map((tc) => ({ input: tc.input, expectedOutput: tc.expectedOutput, isHidden: false }));
+            }
+        } else if (Array.isArray(rawTestCases)) {
+            // Admin preview run inside CreateExam before saving
+            casesToRun = rawTestCases.slice(0, 15).map((tc) => ({
+                input: String(tc.input ?? ''),
+                expectedOutput: tc.expectedOutput !== undefined ? String(tc.expectedOutput) : null,
+                isHidden: false
+            }));
+        } else if (customInput !== undefined && customInput !== null) {
+            casesToRun = [{ input: String(customInput), expectedOutput: null, isHidden: false }];
+        }
+
+        const evalResult = await evaluateCodingSubmission(lang, code, casesToRun);
+        return res.json({
+            success: true,
+            data: evalResult
+        });
+    } catch (error) {
+        console.error('runExamCodingQuestion error:', error);
+        return res.status(500).json({ success: false, error: error.message || 'Code execution failed' });
     }
 };
 

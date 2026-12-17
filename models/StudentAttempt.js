@@ -36,11 +36,17 @@ const studentAttemptSchema = new mongoose.Schema({
     },
     answers: [{
         questionId: { type: mongoose.Schema.Types.ObjectId, ref: 'Question' },
-        answer: [String], // Array of IDs or text for fill-blanks
+        answer: [String], // Array of IDs or text for fill-blanks / JSON for coding
         isCorrect: Boolean,
         isSkipped: { type: Boolean, default: false },
         marksObtained: Number,
-        timeSpent: Number // seconds
+        timeSpent: Number, // seconds
+        codingEvaluation: {
+            language: String,
+            passedCount: Number,
+            totalCount: Number,
+            status: String
+        }
     }],
     totalScore: { type: Number, default: 0 },
     percentage: { type: Number, default: 0 },
