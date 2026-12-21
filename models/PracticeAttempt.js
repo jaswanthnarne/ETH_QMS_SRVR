@@ -3,6 +3,7 @@ const mongoose = require('mongoose');
 const practiceAttemptAnswerSchema = new mongoose.Schema(
     {
         questionId: { type: String, required: true },
+        sourceBankId: { type: mongoose.Schema.Types.ObjectId, ref: 'QuestionBank', default: null },
         questionText: { type: String, default: '' },
         questionType: { type: String, default: 'single_correct' },
         selectedAnswer: { type: mongoose.Schema.Types.Mixed, default: null },
@@ -92,6 +93,10 @@ const practiceAttemptSchema = new mongoose.Schema(
             extensionOverlays: { type: Number, default: 0 },
             totalViolations: { type: Number, default: 0 },
             autoSubmittedByViolation: { type: Boolean, default: false }
+        },
+        isDynamicRandomPaper: {
+            type: Boolean,
+            default: false
         },
         completedAt: {
             type: Date,

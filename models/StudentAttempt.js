@@ -29,6 +29,10 @@ const studentAttemptSchema = new mongoose.Schema({
         type: mongoose.Schema.Types.ObjectId,
         ref: 'Question'
     }],
+    dynamicQuestions: {
+        type: [mongoose.Schema.Types.Mixed],
+        default: []
+    },
     certificateId: {
         type: String,
         unique: true,

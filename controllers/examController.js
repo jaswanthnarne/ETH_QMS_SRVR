@@ -1,5 +1,6 @@
 const Exam = require('../models/Exam');
 const Question = require('../models/Question');
+const QuestionBank = require('../models/QuestionBank');
 const TrainerExamKey = require('../models/TrainerExamKey');
 const StudentAttempt = require('../models/StudentAttempt');
 const Student = require('../models/Student');
@@ -460,8 +461,97 @@ exports.startAttempt = async (req, res) => {
 
         if (!attempt) {
             let assignedQuestions = [];
+            let dynamicQuestions = [];
 
-            if (exam) {
+            const dbp = exam?.dynamicBankPaper || {};
+            const mcqMode = dbp.mcqMode || 'fixed';
+            const codingMode = dbp.codingMode || 'fixed';
+            const hasDynamicBankSection = Boolean(dbp.enabled && (mcqMode === 'random' || codingMode === 'random'));
+
+            if (exam && hasDynamicBankSection) {
+                const QB_CAT_MAP = {
+                    sca: ['single_correct', 'mcq'],
+                    mca: ['multiple_correct', 'multiple'],
+                    fib: ['fill_blank', 'fill_blanks'],
+                    numeric: ['numeric'],
+                    true_false: ['true_false'],
+                    coding: ['coding']
+                };
+                const toOid = (val) => {
+                    if (!val) return null;
+                    try {
+                        return new mongoose.Types.ObjectId(String(val));
+                    } catch {
+                        return null;
+                    }
+                };
+                const baseMatch = {};
+                const cid = toOid(dbp.sourceCollegeId || exam.collegeId);
+                if (cid) baseMatch.collegeId = cid;
+                const crId = toOid(dbp.sourceCourseId || exam.courseId);
+                if (crId) baseMatch.courseId = crId;
+                if (Array.isArray(dbp.selectedModules) && dbp.selectedModules.length > 0) {
+                    baseMatch.moduleNumber = { $in: dbp.selectedModules.map(Number).filter((n) => n >= 1) };
+                }
+                if (dbp.difficulty) baseMatch.difficulty = String(dbp.difficulty).toLowerCase();
+
+                const mapBankToExamSnapshot = (bq, secIdx, customPts) => {
+                    const isCoding = bq.type === 'coding';
+                    return {
+                        _id: new mongoose.Types.ObjectId(),
+                        sourceBankId: bq._id,
+                        type: bq.type,
+                        text: bq.text || bq.codingDetails?.title || '',
+                        points: Math.max(1, Number(customPts) || (isCoding ? 10 : 2)),
+                        sectionIndex: secIdx,
+                        correctAnswerText: bq.correctAnswerText || null,
+                        options: bq.options || { choices: [] },
+                        ...(isCoding ? { codingDetails: normalizeCodingDetails(bq.codingDetails || {}) } : {})
+                    };
+                };
+
+                let mcqPart = [];
+                if (mcqMode === 'fixed') {
+                    const fixedMcqs = await Question.find({ examId, type: { $ne: 'coding' } }).sort({ order: 1 }).lean();
+                    mcqPart = fixedMcqs.map((q) => ({ ...q, sectionIndex: 0 }));
+                } else if (mcqMode === 'random') {
+                    const wantMcq = Math.max(0, Number(dbp.mcqCount) || 0);
+                    if (wantMcq > 0) {
+                        const cats =
+                            Array.isArray(dbp.objectiveCategories) && dbp.objectiveCategories.length > 0
+                                ? dbp.objectiveCategories
+                                : ['sca', 'mca', 'fib', 'numeric', 'true_false'];
+                        const objTypes = [...new Set(cats.flatMap((c) => QB_CAT_MAP[c] || []))].filter((t) => t !== 'coding');
+                        const objMatch = {
+                            ...baseMatch,
+                            type: objTypes.length > 0 ? { $in: objTypes } : { $ne: 'coding' }
+                        };
+                        const sampledObj = await QuestionBank.aggregate([
+                            { $match: objMatch },
+                            { $sample: { size: wantMcq } }
+                        ]);
+                        mcqPart = sampledObj.map((bq) => mapBankToExamSnapshot(bq, 0, dbp.mcqMarks));
+                    }
+                }
+
+                let codingPart = [];
+                const codingSecIdx = mcqPart.length > 0 ? 1 : 0;
+                if (codingMode === 'fixed') {
+                    const fixedCodings = await Question.find({ examId, type: 'coding' }).sort({ order: 1 }).lean();
+                    codingPart = fixedCodings.map((q) => ({ ...q, sectionIndex: codingSecIdx }));
+                } else if (codingMode === 'random') {
+                    const wantCode = Math.max(0, Number(dbp.codingCount) || 0);
+                    if (wantCode > 0) {
+                        const sampledCode = await QuestionBank.aggregate([
+                            { $match: { ...baseMatch, type: 'coding' } },
+                            { $sample: { size: wantCode } }
+                        ]);
+                        codingPart = sampledCode.map((bq) => mapBankToExamSnapshot(bq, codingSecIdx, dbp.codingMarks));
+                    }
+                }
+
+                dynamicQuestions = [...mcqPart, ...codingPart];
+            } else if (exam) {
                 if (exam.settings?.enableSections && exam.sections?.length > 0) {
                     const allQuestions = await Question.find({ examId });
                     let groupedQs = [];
@@ -510,6 +600,7 @@ exports.startAttempt = async (req, res) => {
                 ipAddress,
                 userAgent,
                 assignedQuestions,
+                dynamicQuestions,
                 clientSessionId: crypto.randomUUID()
             });
             try {
@@ -544,7 +635,17 @@ exports.startAttempt = async (req, res) => {
         }
 
         let newQuestions = null;
-        if (attempt.assignedQuestions && attempt.assignedQuestions.length > 0) {
+        if (Array.isArray(attempt.dynamicQuestions) && attempt.dynamicQuestions.length > 0) {
+            newQuestions = attempt.dynamicQuestions.map((q) => ({
+                id: q._id,
+                text: q.text,
+                type: q.type,
+                points: q.points,
+                sectionIndex: q.sectionIndex || 0,
+                options: q.options?.choices?.map((c) => c.text) || [],
+                codingDetails: sanitizeCodingDetailsForStudent(q)
+            }));
+        } else if (attempt.assignedQuestions && attempt.assignedQuestions.length > 0) {
             const unorderedQuestions = await Question.find({ _id: { $in: attempt.assignedQuestions } });
             // Preserve the randomly shuffled order from assignedQuestions
             const parsedIds = attempt.assignedQuestions.map(id => id.toString());
@@ -686,7 +787,9 @@ exports.submitExamAttempt = async (req, res) => {
         }
 
         let questions;
-        if (attempt.assignedQuestions && attempt.assignedQuestions.length > 0) {
+        if (Array.isArray(attempt.dynamicQuestions) && attempt.dynamicQuestions.length > 0) {
+            questions = attempt.dynamicQuestions;
+        } else if (attempt.assignedQuestions && attempt.assignedQuestions.length > 0) {
             const unordered = await Question.find({ _id: { $in: attempt.assignedQuestions } });
             const parsedIds = attempt.assignedQuestions.map(id => id.toString());
             questions = parsedIds.map(id => unordered.find(q => q._id.toString() === id)).filter(Boolean);
@@ -820,6 +923,52 @@ exports.submitExamAttempt = async (req, res) => {
         if (violations) attempt.violations = violations;
 
         await attempt.save();
+
+        // Record detailed student exam submission activity
+        (async () => {
+            try {
+                const Student = require('../models/Student');
+                const { logUserActivity, summarizeDevice } = require('../utils/activityLogger');
+                const roll = (attempt.studentDetails?.rollNumber || '').trim();
+                const stu = roll
+                    ? await Student.findOne({ usn: { $regex: new RegExp(`^${roll.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') } }).select('_id name usn collegeId').lean()
+                    : null;
+                if (stu) {
+                    const totalViolations =
+                        (attempt.violations?.tabSwitches || 0) +
+                        (attempt.violations?.fullScreenExits || 0) +
+                        (attempt.violations?.copyAttempts || 0) +
+                        (attempt.violations?.windowBlurs || 0);
+                    await logUserActivity({
+                        actorType: 'student',
+                        actorId: stu._id,
+                        actorName: stu.name || attempt.studentDetails?.name || '',
+                        actorIdentifier: stu.usn || roll,
+                        actorRole: 'student',
+                        collegeId: stu.collegeId || null,
+                        category: 'exam',
+                        action: isAutoSubmit ? 'AUTO_SUBMIT_EXAM' : 'SUBMIT_EXAM',
+                        summary: `${isAutoSubmit ? 'Auto-submitted' : 'Submitted'} "${attempt.examId?.title || 'Exam'}" — Score: ${attempt.totalScore}/${maxScore} (${attempt.percentage.toFixed(1)}% · ${attempt.result.toUpperCase()})${totalViolations ? ` · ${totalViolations} proctor flag(s)` : ''}`,
+                        method: 'POST',
+                        path: '/api/exam/submit',
+                        statusCode: 200,
+                        metadata: {
+                            attemptId: attempt._id,
+                            examId: attempt.examId?._id,
+                            score: attempt.totalScore,
+                            maxScore,
+                            percentage: Number(attempt.percentage.toFixed(1)),
+                            result: attempt.result,
+                            violations: totalViolations,
+                            device: summarizeDevice(req.headers['user-agent'])
+                        },
+                        req
+                    });
+                }
+            } catch (logErr) {
+                console.error('[ExamSubmitActivity] error:', logErr.message);
+            }
+        })();
 
         // Send Brevo Email asynchronously to not block response
         if (attempt.studentDetails && attempt.studentDetails.email) {

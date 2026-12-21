@@ -882,12 +882,21 @@ exports.createExam = async (req, res) => {
     try {
         const { 
             collegeId, courseId, title, department, description, duration, 
-            totalMarks, passingMarks, instructions, settings, questions, batches
+            totalMarks, passingMarks, instructions, settings, questions, batches,
+            questionBankBlueprint, dynamicBankPaper
         } = req.body;
 
         if (collegeId && !checkCollegeScope(req.user, collegeId)) {
             return res.status(403).json({ success: false, error: 'Unauthorized: Action out of assigned regional scope' });
         }
+
+        const sanitizedBlueprint = questionBankBlueprint && typeof questionBankBlueprint === 'object'
+            ? {
+                  ...questionBankBlueprint,
+                  generatedAt: questionBankBlueprint.generatedAt || (questionBankBlueprint.connected ? new Date() : null),
+                  generatedBy: req.user._id
+              }
+            : undefined;
 
         // 1. Create the Exam
         const exam = await Exam.create({
@@ -897,6 +906,8 @@ exports.createExam = async (req, res) => {
             scheduledDate: req.body.scheduledDate || Date.now(),
             expiryDate: req.body.expiryDate || null,
             sections: req.body.sections || [],
+            ...(sanitizedBlueprint ? { questionBankBlueprint: sanitizedBlueprint } : {}),
+            ...(dynamicBankPaper && typeof dynamicBankPaper === 'object' ? { dynamicBankPaper } : {}),
             settings: {
                 ...settings,
                 // Ensure defaults for critical fields if not provided
@@ -958,6 +969,10 @@ exports.createExam = async (req, res) => {
                     sectionIndex: q.sectionIndex || 0,
                     correctAnswerText,
                     options: { choices },
+                    sourceBankId: q.sourceBankId || null,
+                    sourceCourseId: q.sourceCourseId || null,
+                    sourceModuleNumber: q.sourceModuleNumber || null,
+                    sourceModuleName: q.sourceModuleName || '',
                     ...(qType === 'coding' ? { codingDetails: normalizeCodingDetails(q.codingDetails) } : {})
                 };
             });
@@ -1035,6 +1050,21 @@ exports.updateExam = async (req, res) => {
         exam.scheduledDate = payload.scheduledDate || exam.scheduledDate;
         exam.expiryDate = payload.expiryDate || null;
         exam.sections = payload.sections || [];
+        if (payload.questionBankBlueprint && typeof payload.questionBankBlueprint === 'object') {
+            exam.questionBankBlueprint = {
+                ...payload.questionBankBlueprint,
+                generatedAt: payload.questionBankBlueprint.generatedAt || new Date(),
+                generatedBy: req.user._id
+            };
+            exam.markModified('questionBankBlueprint');
+        }
+        if (payload.dynamicBankPaper && typeof payload.dynamicBankPaper === 'object') {
+            exam.dynamicBankPaper = {
+                ...(exam.dynamicBankPaper?.toObject ? exam.dynamicBankPaper.toObject() : exam.dynamicBankPaper || {}),
+                ...payload.dynamicBankPaper
+            };
+            exam.markModified('dynamicBankPaper');
+        }
         if (payload.settings) {
             exam.settings = { ...exam.settings.toObject(), ...payload.settings };
             exam.markModified('settings');
@@ -1103,6 +1133,10 @@ exports.updateExam = async (req, res) => {
                     sectionIndex: q.sectionIndex || 0,
                     correctAnswerText,
                     options: { choices },
+                    sourceBankId: q.sourceBankId || null,
+                    sourceCourseId: q.sourceCourseId || null,
+                    sourceModuleNumber: q.sourceModuleNumber || null,
+                    sourceModuleName: q.sourceModuleName || '',
                     ...(qType === 'coding' ? { codingDetails: normalizeCodingDetails(q.codingDetails) } : {})
                 };
 

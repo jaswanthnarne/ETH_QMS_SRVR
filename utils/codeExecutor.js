@@ -16,7 +16,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { spawn, spawnSync } = require('child_process');
 
-const SUPPORTED_LANGUAGES = ['python', 'javascript', 'java', 'cpp', 'c'];
+const SUPPORTED_LANGUAGES = ['python', 'javascript'];
 
 const DEFAULT_STARTER_CODES = {
     python: `import sys

@@ -52,7 +52,7 @@ const questionSchema = new mongoose.Schema({
         },
         allowedLanguages: {
             type: [String],
-            default: ['python', 'javascript', 'java', 'cpp', 'c']
+            default: ['python', 'javascript']
         },
         defaultLanguage: { type: String, default: 'python' },
         language: { type: String, default: 'python' },
@@ -72,6 +72,24 @@ const questionSchema = new mongoose.Schema({
         }]
     },
     imageUrl: String,
+    sourceBankId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'QuestionBank',
+        default: null
+    },
+    sourceCourseId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'Course',
+        default: null
+    },
+    sourceModuleNumber: {
+        type: Number,
+        default: null
+    },
+    sourceModuleName: {
+        type: String,
+        default: ''
+    },
     metadata: {
         topic: String,
         difficulty: {

@@ -1,6 +1,7 @@
 const User = require('../models/User');
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
+const { logUserActivity, summarizeDevice } = require('../utils/activityLogger');
 
 // @desc    Authenticate user & get token
 // @route   POST /api/auth/login
@@ -62,6 +63,25 @@ const loginUser = async (req, res) => {
                     timestamp: new Date()
                 });
             }
+
+            const fullName = `${user.firstName || ''} ${user.lastName || ''}`.trim() || user.username || user.email || '';
+            req._activityLogged = true;
+            logUserActivity({
+                actorType: 'user',
+                actorId: user._id,
+                actorName: fullName,
+                actorIdentifier: user.employeeId || user.email || user.phone || '',
+                actorRole: user.role,
+                collegeId: user.collegeId || null,
+                category: 'auth',
+                action: 'LOGIN',
+                summary: `Logged in via ${summarizeDevice(req.headers['user-agent'])}${hadExistingSession ? ' (replaced previous active session)' : ''}`,
+                method: 'POST',
+                path: '/api/auth/login',
+                statusCode: 200,
+                metadata: { device: summarizeDevice(req.headers['user-agent']), replacedPreviousSession: hadExistingSession },
+                req
+            });
 
             res.json({
                 success: true,
@@ -176,4 +196,31 @@ const generateToken = (id, sessionId) => {
     });
 };
 
-module.exports = { loginUser, getMe, seedAdmin, ensureDefaultOpsAdmin };
+const logStaffClientActivity = async (req, res) => {
+    try {
+        const { category = 'navigation', action = 'PAGE_VIEW', summary = '', path = '', metadata = {} } = req.body || {};
+        const fullName = `${req.user.firstName || ''} ${req.user.lastName || ''}`.trim() || req.user.username || req.user.email || '';
+        req._activityLogged = true;
+        await logUserActivity({
+            actorType: 'user',
+            actorId: req.user._id,
+            actorName: fullName,
+            actorIdentifier: req.user.employeeId || req.user.email || req.user.phone || '',
+            actorRole: req.user.role,
+            collegeId: req.user.collegeId || null,
+            category,
+            action,
+            summary: summary || `Opened ${path || 'page'}`,
+            method: 'PAGE',
+            path: path || '',
+            statusCode: 200,
+            metadata: { ...metadata, device: summarizeDevice(req.headers['user-agent']) },
+            req
+        });
+        res.json({ success: true });
+    } catch (err) {
+        res.status(500).json({ success: false, error: err.message });
+    }
+};
+
+module.exports = { loginUser, getMe, seedAdmin, ensureDefaultOpsAdmin, logStaffClientActivity };

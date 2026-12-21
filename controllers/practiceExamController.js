@@ -1,14 +1,131 @@
 const jwt = require('jsonwebtoken');
+const mongoose = require('mongoose');
 const ExcelJS = require('exceljs');
 const { Readable } = require('stream');
 const PracticeCategory = require('../models/PracticeCategory');
 const PracticeExam = require('../models/PracticeExam');
 const PracticeAttempt = require('../models/PracticeAttempt');
+const PracticePaperSession = require('../models/PracticePaperSession');
+const QuestionBank = require('../models/QuestionBank');
 const User = require('../models/User');
 const Student = require('../models/Student');
 const College = require('../models/College');
 const Batch = require('../models/Batch');
+const { evaluateCodingSubmission, normalizeCodingDetails } = require('../utils/codeExecutor');
 const { STARTER_PRACTICE_CATEGORIES } = require('../data/practiceExamsSeedData');
+
+const QB_CATEGORY_TYPES = {
+    sca: ['single_correct', 'mcq'],
+    mca: ['multiple_correct', 'multiple'],
+    fib: ['fill_blank', 'fill_blanks'],
+    numeric: ['numeric'],
+    true_false: ['true_false'],
+    coding: ['coding']
+};
+
+const toObjId = (val) => {
+    if (!val) return null;
+    try {
+        return new mongoose.Types.ObjectId(String(val));
+    } catch {
+        return null;
+    }
+};
+
+const mapBankDocToPracticeQuestion = (bq, { mcqMarks = 1, codingMarks = 10 } = {}) => {
+    const isCoding = bq.type === 'coding';
+    const qId = new mongoose.Types.ObjectId();
+    const diff = String(bq.difficulty || 'medium').toLowerCase();
+    const normDiff = diff === 'easy' ? 'Easy' : diff === 'hard' ? 'Hard' : 'Medium';
+
+    if (isCoding) {
+        const normCoding = normalizeCodingDetails(bq.codingDetails || {});
+        return {
+            _id: qId,
+            type: 'coding',
+            text: bq.text || normCoding.title || '',
+            points: Math.max(1, Number(codingMarks) || 10),
+            options: [],
+            correctAnswerText: '',
+            explanation: bq.explanation || normCoding.explanation || '',
+            topicTag: bq.topic || bq.moduleName || '',
+            difficulty: normDiff,
+            codingDetails: normCoding,
+            sourceBankId: bq._id,
+            sourceCourseId: bq.courseId || null,
+            sourceModuleNumber: bq.moduleNumber || 1,
+            sourceModuleName: bq.moduleName || `Module ${bq.moduleNumber || 1}`
+        };
+    }
+
+    const normType =
+        bq.type === 'mcq'
+            ? 'single_correct'
+            : bq.type === 'multiple'
+                ? 'multiple_correct'
+                : bq.type === 'fill_blanks'
+                    ? 'fill_blank'
+                    : bq.type || 'single_correct';
+
+    const rawChoices = bq.options?.choices || [];
+    let options = [];
+    if (normType === 'true_false') {
+        const trueIsCorrect =
+            rawChoices.find((c) => String(c.text).toLowerCase() === 'true')?.isCorrect ??
+            String(bq.correctAnswerText || '').toLowerCase() !== 'false';
+        options = [
+            { id: 'A', text: 'True', isCorrect: Boolean(trueIsCorrect) },
+            { id: 'B', text: 'False', isCorrect: !trueIsCorrect }
+        ];
+    } else if (normType === 'single_correct' || normType === 'multiple_correct') {
+        options = rawChoices.map((c, idx) => ({
+            id: String.fromCharCode(65 + idx),
+            text: String(c.text || ''),
+            isCorrect: Boolean(c.isCorrect)
+        }));
+    }
+
+    return {
+        _id: qId,
+        type: normType,
+        text: bq.text || '',
+        points: Math.max(0.25, Number(mcqMarks) || 1),
+        options,
+        correctAnswerText:
+            normType === 'fill_blank' || normType === 'numeric'
+                ? String(bq.correctAnswerText || '')
+                : '',
+        explanation: bq.explanation || '',
+        topicTag: bq.topic || bq.moduleName || '',
+        difficulty: normDiff,
+        sourceBankId: bq._id,
+        sourceCourseId: bq.courseId || null,
+        sourceModuleNumber: bq.moduleNumber || 1,
+        sourceModuleName: bq.moduleName || `Module ${bq.moduleNumber || 1}`
+    };
+};
+
+const normalizePracticeSettings = (raw = {}) => ({
+    shuffleQuestions: Boolean(raw.shuffleQuestions),
+    shuffleOptions: Boolean(raw.shuffleOptions),
+    showExplanations: raw.showExplanations !== false,
+    showResultImmediately: raw.showResultImmediately !== false,
+    enableNegativeMarking: Boolean(raw.enableNegativeMarking),
+    negativeMarkValue: Number(raw.negativeMarkValue || 0.25),
+    allowCopyPaste: Boolean(raw.allowCopyPaste),
+    blockTabSwitch: raw.blockTabSwitch !== false,
+    maxTabSwitches:
+        raw.maxTabSwitches !== undefined && raw.maxTabSwitches !== null
+            ? Math.max(0, Number(raw.maxTabSwitches))
+            : 3,
+    blockDevTools: raw.blockDevTools !== false,
+    blockScreenshots: raw.blockScreenshots !== false,
+    blockExtensions: raw.blockExtensions !== false,
+    requireFullscreen: raw.requireFullscreen !== false,
+    requireWebcam: Boolean(raw.requireWebcam),
+    requireMic: Boolean(raw.requireMic),
+    requireScreenshare: Boolean(raw.requireScreenshare)
+});
 
 const PRACTICE_ADMIN_ROLES = ['super_admin', 'ops_admin', 'ast_ops_admin', 'college_admin'];
 
@@ -688,11 +805,32 @@ const getAdminOverview = async (req, res) => {
                 uniqueStudents: 0,
                 avgPercentage: 0
             };
-            const questionCount = Array.isArray(ex.questions) ? ex.questions.length : 0;
+            const qList = Array.isArray(ex.questions) ? ex.questions : [];
+            const dbp = ex.dynamicBankPaper || {};
+            const mcqMode = dbp.mcqMode || (dbp.enabled ? (dbp.programmingMode === 'only' ? 'none' : 'random') : 'fixed');
+            const codingMode = dbp.codingMode || (dbp.enabled ? (dbp.programmingMode === 'exclude' ? 'none' : 'random') : 'fixed');
+            const fixedCodingCount = qList.filter((q) => q?.type === 'coding').length;
+            const fixedMcqCount = Math.max(0, qList.length - fixedCodingCount);
+
+            const mcqCount =
+                mcqMode === 'random'
+                    ? Math.max(0, Number(dbp.mcqCount) || 0)
+                    : mcqMode === 'fixed'
+                    ? fixedMcqCount
+                    : 0;
+            const codingCount =
+                codingMode === 'random'
+                    ? Math.max(0, Number(dbp.codingCount) || 0)
+                    : codingMode === 'fixed'
+                    ? fixedCodingCount
+                    : 0;
+            const questionCount = mcqCount + codingCount;
             const { questions: _omitQuestions, ...meta } = ex;
             return {
                 ...meta,
                 questionCount,
+                mcqCount,
+                codingCount,
                 analytics: st
             };
         });
@@ -888,15 +1026,22 @@ const createPracticeExam = async (req, res) => {
             durationMinutes: body.durationMinutes !== undefined ? Math.max(0, Number(body.durationMinutes)) : 15,
             maxAttempts: body.maxAttempts !== undefined ? Math.max(0, Number(body.maxAttempts)) : 0,
             passingPercentage: body.passingPercentage !== undefined ? Number(body.passingPercentage) : 40,
-            settings: {
-                shuffleQuestions: Boolean(body.settings?.shuffleQuestions),
-                shuffleOptions: Boolean(body.settings?.shuffleOptions),
-                showExplanations: body.settings?.showExplanations !== false,
-                showResultImmediately: body.settings?.showResultImmediately !== false,
-                enableNegativeMarking: Boolean(body.settings?.enableNegativeMarking),
-                negativeMarkValue: Number(body.settings?.negativeMarkValue || 0.25)
-            },
+            settings: normalizePracticeSettings(body.settings || {}),
+            ...(body.dynamicBankPaper && typeof body.dynamicBankPaper === 'object'
+                ? { dynamicBankPaper: body.dynamicBankPaper }
+                : {}),
             questions: Array.isArray(body.questions) ? body.questions : [],
+            ...(body.questionBankBlueprint && typeof body.questionBankBlueprint === 'object'
+                ? {
+                    questionBankBlueprint: {
+                        ...body.questionBankBlueprint,
+                        generatedAt:
+                            body.questionBankBlueprint.generatedAt ||
+                            (body.questionBankBlueprint.connected ? new Date() : null),
+                        generatedBy: req.user?._id || null
+                    }
+                }
+                : {}),
             createdBy: req.user?._id || null
         });
 
@@ -942,10 +1087,29 @@ const updatePracticeExam = async (req, res) => {
         });
 
         if (req.body.settings && typeof req.body.settings === 'object') {
-            exam.settings = {
+            const merged = {
                 ...(exam.settings?.toObject ? exam.settings.toObject() : exam.settings || {}),
                 ...req.body.settings
             };
+            exam.settings = normalizePracticeSettings(merged);
+            exam.markModified('settings');
+        }
+
+        if (req.body.dynamicBankPaper && typeof req.body.dynamicBankPaper === 'object') {
+            exam.dynamicBankPaper = {
+                ...(exam.dynamicBankPaper?.toObject ? exam.dynamicBankPaper.toObject() : exam.dynamicBankPaper || {}),
+                ...req.body.dynamicBankPaper
+            };
+            exam.markModified('dynamicBankPaper');
+        }
+
+        if (req.body.questionBankBlueprint && typeof req.body.questionBankBlueprint === 'object') {
+            exam.questionBankBlueprint = {
+                ...req.body.questionBankBlueprint,
+                generatedAt: req.body.questionBankBlueprint.generatedAt || new Date(),
+                generatedBy: req.user?._id || null
+            };
+            exam.markModified('questionBankBlueprint');
         }
 
         await exam.save();
@@ -1012,8 +1176,8 @@ const getStudentPracticeCatalog = async (req, res) => {
                 .lean(),
             isStudent
                 ? PracticeAttempt.find({ studentId: req.student._id })
-                      .sort({ createdAt: -1 })
-                      .lean()
+                    .sort({ createdAt: -1 })
+                    .lean()
                 : Promise.resolve([])
         ]);
 
@@ -1055,14 +1219,29 @@ const getStudentPracticeCatalog = async (req, res) => {
                     maxAttempts: ex.maxAttempts,
                     passingPercentage: ex.passingPercentage,
                     totalMarks: ex.totalMarks,
-                    questionCount: Array.isArray(ex.questions) ? ex.questions.length : 0,
+                    questionCount: (() => {
+                        const qList = Array.isArray(ex.questions) ? ex.questions : [];
+                        const dbp = ex.dynamicBankPaper || {};
+                        const mcqMode = dbp.mcqMode || (dbp.enabled ? (dbp.programmingMode === 'only' ? 'none' : 'random') : 'fixed');
+                        const codingMode = dbp.codingMode || (dbp.enabled ? (dbp.programmingMode === 'exclude' ? 'none' : 'random') : 'fixed');
+                        const fixedCode = qList.filter((q) => q?.type === 'coding').length;
+                        const fixedMcq = Math.max(0, qList.length - fixedCode);
+                        const mC = mcqMode === 'random' ? Math.max(0, Number(dbp.mcqCount) || 0) : mcqMode === 'fixed' ? fixedMcq : 0;
+                        const cC = codingMode === 'random' ? Math.max(0, Number(dbp.codingCount) || 0) : codingMode === 'fixed' ? fixedCode : 0;
+                        return mC + cC;
+                    })(),
+                    isDynamicRandomPaper: Boolean(
+                        ex.dynamicBankPaper?.enabled ||
+                            ex.dynamicBankPaper?.mcqMode === 'random' ||
+                            ex.dynamicBankPaper?.codingMode === 'random'
+                    ),
                     isLocked: Boolean(ex.isLocked || parentCat?.isLocked),
                     lockMessage: ex.isLocked
                         ? ex.lockMessage
                         : parentCat?.isLocked
-                          ? parentCat.lockMessage
-                          : '',
-                    settings: ex.settings,
+                            ? parentCat.lockMessage
+                            : '',
+                    settings: normalizePracticeSettings(ex.settings || {}),
                     studentStats: {
                         attemptsUsed: examAttempts.length,
                         attemptsRemaining:
@@ -1151,13 +1330,134 @@ const startPracticeExam = async (req, res) => {
             }
         }
 
-        let questions = (exam.questions || []).map((q) => {
+        // Per-Section Hybrid Fixed vs Live Random Paper Assembly
+        const dbp = exam.dynamicBankPaper || {};
+        const mcqMode = dbp.mcqMode || (dbp.enabled ? (dbp.programmingMode === 'only' ? 'none' : 'random') : 'fixed');
+        const codingMode = dbp.codingMode || (dbp.enabled ? (dbp.programmingMode === 'exclude' ? 'none' : 'random') : 'fixed');
+        const hasRandomSection = mcqMode === 'random' || codingMode === 'random';
+
+        let sourceQuestions = exam.questions || [];
+        let paperSessionId = null;
+        let effectiveTotalMarks = exam.totalMarks;
+
+        if (hasRandomSection || mcqMode === 'none' || codingMode === 'none') {
+            const fixedMcqs = (exam.questions || []).filter((q) => q.type !== 'coding');
+            const fixedCodings = (exam.questions || []).filter((q) => q.type === 'coding');
+
+            const baseMatch = {};
+            const cid = toObjId(dbp.sourceCollegeId);
+            if (cid) baseMatch.collegeId = cid;
+            const crId = toObjId(dbp.sourceCourseId);
+            if (crId) baseMatch.courseId = crId;
+            if (Array.isArray(dbp.selectedModules) && dbp.selectedModules.length > 0) {
+                baseMatch.moduleNumber = { $in: dbp.selectedModules.map(Number).filter((n) => n >= 1) };
+            }
+            if (dbp.difficulty) baseMatch.difficulty = String(dbp.difficulty).toLowerCase();
+
+            let finalMcqs = [];
+            if (mcqMode === 'fixed') {
+                finalMcqs = fixedMcqs;
+            } else if (mcqMode === 'random') {
+                const wantMcq = Math.max(0, Number(dbp.mcqCount) || 0);
+                if (wantMcq > 0) {
+                    const cats =
+                        Array.isArray(dbp.objectiveCategories) && dbp.objectiveCategories.length > 0
+                            ? dbp.objectiveCategories
+                            : ['sca', 'mca', 'fib', 'numeric', 'true_false'];
+                    const objTypes = [...new Set(cats.flatMap((c) => QB_CATEGORY_TYPES[c] || []))].filter(
+                        (t) => t !== 'coding'
+                    );
+                    const objMatch = {
+                        ...baseMatch,
+                        type: objTypes.length > 0 ? { $in: objTypes } : { $ne: 'coding' }
+                    };
+                    const sampledObj = await QuestionBank.aggregate([
+                        { $match: objMatch },
+                        { $sample: { size: wantMcq } }
+                    ]);
+                    finalMcqs = sampledObj.map((doc) =>
+                        mapBankDocToPracticeQuestion(doc, {
+                            mcqMarks: dbp.mcqMarks,
+                            codingMarks: dbp.codingMarks
+                        })
+                    );
+                }
+            }
+
+            let finalCodings = [];
+            if (codingMode === 'fixed') {
+                finalCodings = fixedCodings;
+            } else if (codingMode === 'random') {
+                const wantCode = Math.max(0, Number(dbp.codingCount) || 0);
+                if (wantCode > 0) {
+                    const codeMatch = { ...baseMatch, type: 'coding' };
+                    const sampledCode = await QuestionBank.aggregate([
+                        { $match: codeMatch },
+                        { $sample: { size: wantCode } }
+                    ]);
+                    finalCodings = sampledCode.map((doc) =>
+                        mapBankDocToPracticeQuestion(doc, {
+                            mcqMarks: dbp.mcqMarks,
+                            codingMarks: dbp.codingMarks
+                        })
+                    );
+                }
+            }
+
+            sourceQuestions = [...finalMcqs, ...finalCodings];
+            if (sourceQuestions.length === 0) {
+                return res.status(400).json({
+                    success: false,
+                    error: 'No questions available for this exam. Ensure matching questions exist in the Question Bank or add fixed questions.'
+                });
+            }
+
+            effectiveTotalMarks = Number(
+                sourceQuestions.reduce((sum, q) => sum + (Number(q.points) || 1), 0).toFixed(2)
+            );
+
+            if (hasRandomSection) {
+                const sessionDoc = await PracticePaperSession.create({
+                    practiceExamId: exam._id,
+                    studentId: req.actorType === 'student' ? req.student._id : null,
+                    questions: sourceQuestions,
+                    totalMarks: effectiveTotalMarks
+                });
+                paperSessionId = String(sessionDoc._id);
+            }
+        }
+
+        let questions = sourceQuestions.map((q) => {
             let opts = (q.options || []).map((o) => ({
                 id: o.id,
                 text: o.text
             }));
             if (exam.settings?.shuffleOptions && opts.length > 1) {
                 opts = [...opts].sort(() => Math.random() - 0.5);
+            }
+            let sanitizedCoding = undefined;
+            if (q.type === 'coding') {
+                const norm = normalizeCodingDetails(q.codingDetails || {});
+                const allCases = Array.isArray(norm.testCases) ? norm.testCases : [];
+                sanitizedCoding = {
+                    title: norm.title || '',
+                    languageMode: norm.languageMode,
+                    allowedLanguages: norm.allowedLanguages,
+                    defaultLanguage: norm.defaultLanguage,
+                    inputFormat: norm.inputFormat || '',
+                    outputFormat: norm.outputFormat || '',
+                    constraints: norm.constraints || '',
+                    example: norm.example || '',
+                    starterCodes: norm.starterCodes || {},
+                    sampleTestCases: allCases
+                        .filter((tc) => !tc.isHidden)
+                        .map((tc) => ({
+                            input: tc.input,
+                            expectedOutput: tc.expectedOutput,
+                            explanation: tc.explanation || ''
+                        })),
+                    hiddenTestCaseCount: allCases.filter((tc) => tc.isHidden).length
+                };
             }
             return {
                 _id: String(q._id),
@@ -1167,12 +1467,15 @@ const startPracticeExam = async (req, res) => {
                 options: opts,
                 topicTag: q.topicTag || '',
                 difficulty: q.difficulty || 'Medium',
-                imageUrl: q.imageUrl || ''
+                imageUrl: q.imageUrl || '',
+                ...(sanitizedCoding ? { codingDetails: sanitizedCoding } : {})
             };
         });
 
         if (exam.settings?.shuffleQuestions && questions.length > 1) {
-            questions = [...questions].sort(() => Math.random() - 0.5);
+            const mcqs = questions.filter((q) => q.type !== 'coding').sort(() => Math.random() - 0.5);
+            const codes = questions.filter((q) => q.type === 'coding').sort(() => Math.random() - 0.5);
+            questions = [...mcqs, ...codes];
         }
 
         res.json({
@@ -1190,8 +1493,11 @@ const startPracticeExam = async (req, res) => {
                 durationMinutes: exam.durationMinutes,
                 maxAttempts: exam.maxAttempts,
                 passingPercentage: exam.passingPercentage,
-                totalMarks: exam.totalMarks,
-                settings: exam.settings,
+                totalMarks: effectiveTotalMarks,
+                paperSessionId,
+                isDynamicRandomPaper: hasRandomSection,
+                paperModes: { mcqMode, codingMode },
+                settings: normalizePracticeSettings(exam.settings || {}),
                 questions
             }
         });
@@ -1209,9 +1515,22 @@ const submitPracticeExam = async (req, res) => {
             return res.status(404).json({ success: false, error: 'Practice exam not found.' });
         }
 
-        const { responses = {}, timeTakenSeconds = 0, violations = {} } = req.body || {};
+        const { responses = {}, timeTakenSeconds = 0, violations = {}, paperSessionId = null } = req.body || {};
         const negEnabled = Boolean(exam.settings?.enableNegativeMarking);
         const negVal = Number(exam.settings?.negativeMarkValue || 0.25);
+
+        let questionsToGrade = exam.questions || [];
+        let isDynamicRandomPaper = false;
+        if (paperSessionId) {
+            const sessionDoc = await PracticePaperSession.findOne({
+                _id: paperSessionId,
+                practiceExamId: exam._id
+            }).lean();
+            if (sessionDoc && Array.isArray(sessionDoc.questions) && sessionDoc.questions.length > 0) {
+                questionsToGrade = sessionDoc.questions;
+                isDynamicRandomPaper = true;
+            }
+        }
 
         let score = 0;
         let totalMarks = 0;
@@ -1219,7 +1538,8 @@ const submitPracticeExam = async (req, res) => {
         let wrongCount = 0;
         let skippedCount = 0;
 
-        const gradedAnswers = (exam.questions || []).map((q) => {
+        const gradedAnswers = [];
+        for (const q of questionsToGrade) {
             const qId = String(q._id);
             const pts = Number(q.points) || 1;
             totalMarks += pts;
@@ -1233,6 +1553,70 @@ const submitPracticeExam = async (req, res) => {
 
             let correctDisplay = '';
             let isCorrect = false;
+            let marksObtained = 0;
+
+            if (q.type === 'coding') {
+                const normCoding = normalizeCodingDetails(q.codingDetails || {});
+                let language = normCoding.defaultLanguage || 'python';
+                let code = '';
+                if (!isEmpty) {
+                    if (typeof userVal === 'object') {
+                        language = userVal.language || language;
+                        code = String(userVal.code || '');
+                    } else if (typeof userVal === 'string' && userVal.trim().startsWith('{')) {
+                        try {
+                            const parsed = JSON.parse(userVal);
+                            language = parsed.language || language;
+                            code = String(parsed.code || '');
+                        } catch {
+                            code = userVal;
+                        }
+                    } else {
+                        code = String(userVal);
+                    }
+                }
+
+                correctDisplay =
+                    normCoding.solutionCodes?.[language] ||
+                    Object.values(normCoding.solutionCodes || {}).find(Boolean) ||
+                    `Pass all ${normCoding.testCases.length} test case(s)`;
+
+                if (!code.trim()) {
+                    skippedCount++;
+                } else if (normCoding.testCases.length > 0) {
+                    const evalRes = await evaluateCodingSubmission(language, code, normCoding.testCases);
+                    const ratio = evalRes.totalCount > 0 ? evalRes.passedCount / evalRes.totalCount : 0;
+                    marksObtained = Math.round(ratio * pts * 100) / 100;
+                    isCorrect = evalRes.totalCount > 0 && evalRes.passedCount === evalRes.totalCount;
+                    if (isCorrect) correctCount++;
+                    else wrongCount++;
+                    score += marksObtained;
+                } else {
+                    // No test cases attached: award completion credit
+                    isCorrect = true;
+                    marksObtained = pts;
+                    correctCount++;
+                    score += marksObtained;
+                }
+
+                gradedAnswers.push({
+                    questionId: qId,
+                    sourceBankId: q.sourceBankId || null,
+                    questionText: normCoding.title ? `${normCoding.title}: ${q.text}` : q.text,
+                    questionType: 'coding',
+                    selectedAnswer: !code.trim() ? null : JSON.stringify({ language, code }),
+                    correctAnswerDisplay: correctDisplay,
+                    isCorrect,
+                    isSkipped: !code.trim(),
+                    marksObtained: Number(marksObtained.toFixed(2)),
+                    maxPoints: pts,
+                    explanation:
+                        exam.settings?.showExplanations !== false
+                            ? q.explanation || normCoding.explanation || ''
+                            : ''
+                });
+                continue;
+            }
 
             if (q.type === 'numeric' || q.type === 'fill_blank') {
                 correctDisplay = String(q.correctAnswerText || '').trim();
@@ -1265,7 +1649,6 @@ const submitPracticeExam = async (req, res) => {
                 }
             }
 
-            let marksObtained = 0;
             if (isEmpty) {
                 skippedCount++;
             } else if (isCorrect) {
@@ -1280,8 +1663,9 @@ const submitPracticeExam = async (req, res) => {
                 }
             }
 
-            return {
+            gradedAnswers.push({
                 questionId: qId,
+                sourceBankId: q.sourceBankId || null,
                 questionText: q.text,
                 questionType: q.type,
                 selectedAnswer: isEmpty ? null : userVal,
@@ -1291,8 +1675,8 @@ const submitPracticeExam = async (req, res) => {
                 marksObtained: Number(marksObtained.toFixed(2)),
                 maxPoints: pts,
                 explanation: exam.settings?.showExplanations !== false ? q.explanation || '' : ''
-            };
-        });
+            });
+        }
 
         const safeScore = Number(Math.max(0, score).toFixed(2));
         const pct = totalMarks > 0 ? Number(((safeScore / totalMarks) * 100).toFixed(1)) : 0;
@@ -1328,6 +1712,7 @@ const submitPracticeExam = async (req, res) => {
                 skippedCount,
                 timeTakenSeconds: Number(timeTakenSeconds) || 0,
                 passed,
+                isDynamicRandomPaper,
                 violations: {
                     tabSwitches: Number(violations.tabSwitches) || 0,
                     fullscreenExits: Number(violations.fullscreenExits) || 0,

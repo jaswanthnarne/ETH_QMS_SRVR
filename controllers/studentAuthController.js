@@ -9,6 +9,7 @@ const Todo = require('../models/Todo');
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
 const cloudinary = require('cloudinary').v2;
+const { logUserActivity, summarizeDevice } = require('../utils/activityLogger');
 
 // Configure Cloudinary using existing environment keys
 cloudinary.config({
@@ -101,6 +102,28 @@ exports.loginStudent = async (req, res) => {
                 timestamp: new Date()
             });
         }
+
+        req._activityLogged = true;
+        logUserActivity({
+            actorType: 'student',
+            actorId: student._id,
+            actorName: student.name || '',
+            actorIdentifier: student.usn || student.mobile || '',
+            actorRole: 'student',
+            collegeId: student.collegeId?._id || student.collegeId || null,
+            category: 'auth',
+            action: 'LOGIN',
+            summary: `Student logged in via ${summarizeDevice(req.headers['user-agent'])}${hadExistingSession ? ' (replaced previous active session)' : ''}`,
+            method: 'POST',
+            path: '/api/student/login',
+            statusCode: 200,
+            metadata: {
+                device: summarizeDevice(req.headers['user-agent']),
+                batchName: student.batchId?.batchName || '',
+                replacedPreviousSession: hadExistingSession
+            },
+            req
+        });
 
         res.json({
             success: true,
@@ -653,5 +676,34 @@ exports.getStudentStudyMaterials = async (req, res) => {
         });
     } catch (error) {
         res.status(500).json({ success: false, error: error.message });
+    }
+};
+
+// @desc    Record frontend navigation / custom activity event for logged-in student
+// @route   POST /api/student/activity
+// @access  Private (Student)
+exports.logStudentClientActivity = async (req, res) => {
+    try {
+        const { category = 'navigation', action = 'PAGE_VIEW', summary = '', path = '', metadata = {} } = req.body || {};
+        req._activityLogged = true;
+        await logUserActivity({
+            actorType: 'student',
+            actorId: req.student._id,
+            actorName: req.student.name || '',
+            actorIdentifier: req.student.usn || req.student.mobile || '',
+            actorRole: 'student',
+            collegeId: req.student.collegeId?._id || req.student.collegeId || null,
+            category,
+            action,
+            summary: summary || `Opened ${path || 'page'}`,
+            method: 'PAGE',
+            path: path || '',
+            statusCode: 200,
+            metadata: { ...metadata, device: summarizeDevice(req.headers['user-agent']) },
+            req
+        });
+        res.json({ success: true });
+    } catch (err) {
+        res.status(500).json({ success: false, error: err.message });
     }
 };

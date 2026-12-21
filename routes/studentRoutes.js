@@ -20,7 +20,8 @@ const {
     createStudentTodo,
     updateStudentTodo,
     deleteStudentTodoPermanently,
-    getStudentStudyMaterials
+    getStudentStudyMaterials,
+    logStudentClientActivity
 } = require('../controllers/studentAuthController');
 
 
@@ -34,6 +35,7 @@ router.post('/setup-password', setupStudentPassword);
 router.use(protectStudent);
 router.get('/session-check', (req, res) => res.json({ success: true, activeSessionId: req.student?.activeSessionId || null }));
 router.get('/me', getStudentMe);
+router.post('/activity', logStudentClientActivity);
 router.put('/change-password', changeStudentPassword);
 router.put('/profile', updateStudentProfile);
 

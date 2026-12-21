@@ -969,6 +969,8 @@ exports.getUser360Profile = async (req, res) => {
         const { entityType, id } = req.params;
         const User = require('../models/User');
         const StudentAttempt = require('../models/StudentAttempt');
+        const PracticeAttempt = require('../models/PracticeAttempt');
+        const Question = require('../models/Question');
         const AttendanceSession = require('../models/AttendanceSession');
         const TrainingLog = require('../models/TrainingLog');
 
@@ -1008,13 +1010,43 @@ exports.getUser360Profile = async (req, res) => {
 
             // Fetch exam attempts for this student's USN
             const usnRegex = new RegExp(`^${(student.usn || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
-            const attempts = await StudentAttempt.find({
-                'studentDetails.rollNumber': usnRegex
-            })
-                .populate('examId', 'title totalMarks passingPercentage duration courseId')
-                .sort({ createdAt: -1 })
-                .limit(20)
-                .lean();
+            const [attempts, practiceAttempts] = await Promise.all([
+                StudentAttempt.find({
+                    'studentDetails.rollNumber': usnRegex
+                })
+                    .populate('examId', 'title totalMarks passingPercentage duration courseId')
+                    .sort({ createdAt: -1 })
+                    .limit(40)
+                    .lean(),
+                PracticeAttempt.find({ studentId: student._id })
+                    .populate('practiceExamId', 'title durationMinutes totalMarks')
+                    .populate('categoryId', 'name')
+                    .sort({ createdAt: -1 })
+                    .limit(40)
+                    .lean()
+            ]);
+
+            // Determine MCQ vs Coding breakdown per examId in a single lightweight aggregation
+            const examIds = [...new Set(attempts.map((a) => a.examId?._id).filter(Boolean))];
+            const examTypeMap = new Map();
+            if (examIds.length > 0) {
+                const qCounts = await Question.aggregate([
+                    { $match: { examId: { $in: examIds } } },
+                    {
+                        $group: {
+                            _id: '$examId',
+                            codingCount: { $sum: { $cond: [{ $eq: ['$type', 'coding'] }, 1, 0] } },
+                            mcqCount: { $sum: { $cond: [{ $ne: ['$type', 'coding'] }, 1, 0] } }
+                        }
+                    }
+                ]);
+                qCounts.forEach((row) => {
+                    examTypeMap.set(row._id.toString(), {
+                        codingCount: row.codingCount || 0,
+                        mcqCount: row.mcqCount || 0
+                    });
+                });
+            }
 
             // Fetch attendance stats for this student
             const attendanceSessions = await AttendanceSession.find({
@@ -1069,20 +1101,51 @@ exports.getUser360Profile = async (req, res) => {
                         passedCount,
                         avgScore
                     },
-                    attempts: attempts.map((a) => ({
-                        _id: a._id,
-                        examTitle: a.examId?.title || 'Assessment',
-                        totalScore: a.totalScore,
-                        totalMarks: a.examId?.totalMarks || 0,
-                        percentage: Number((a.percentage || 0).toFixed(1)),
-                        result: a.result,
-                        status: a.status,
-                        completedAt: a.completedAt || a.startedAt,
-                        violationsCount:
-                            (a.violations?.tabSwitches || 0) +
-                            (a.violations?.fullScreenExits || 0) +
-                            (a.violations?.copyAttempts || 0) +
-                            (a.violations?.windowBlurs || 0)
+                    attempts: attempts.map((a) => {
+                        const counts = examTypeMap.get((a.examId?._id || '').toString()) || { codingCount: 0, mcqCount: 0 };
+                        const hasCodingAns = (a.answers || []).some((ans) => Boolean(ans.codingEvaluation?.language));
+                        const codingCount = counts.codingCount || (hasCodingAns ? 1 : 0);
+                        const mcqCount = counts.mcqCount;
+                        const examType =
+                            codingCount > 0 && mcqCount > 0
+                                ? 'MCQ + Coding'
+                                : codingCount > 0
+                                ? 'Coding'
+                                : 'MCQ';
+                        return {
+                            _id: a._id,
+                            kind: 'exam',
+                            examTitle: a.examId?.title || 'Assessment',
+                            examType,
+                            mcqCount,
+                            codingCount,
+                            totalScore: a.totalScore,
+                            totalMarks: a.examId?.totalMarks || 0,
+                            percentage: Number((a.percentage || 0).toFixed(1)),
+                            result: a.result,
+                            status: a.status,
+                            startedAt: a.startedAt,
+                            completedAt: a.completedAt || a.startedAt,
+                            violationsCount:
+                                (a.violations?.tabSwitches || 0) +
+                                (a.violations?.fullScreenExits || 0) +
+                                (a.violations?.copyAttempts || 0) +
+                                (a.violations?.windowBlurs || 0)
+                        };
+                    }),
+                    practiceAttempts: practiceAttempts.map((p) => ({
+                        _id: p._id,
+                        kind: 'practice',
+                        examTitle: `${p.categoryId?.name ? `${p.categoryId.name} · ` : ''}${p.practiceExamId?.title || 'Practice Exam'}`,
+                        examType: 'Practice MCQ',
+                        attemptNumber: p.attemptNumber || 1,
+                        totalScore: p.score || 0,
+                        totalMarks: p.totalMarks || 0,
+                        percentage: Number((p.percentage || 0).toFixed(1)),
+                        result: p.passed ? 'pass' : 'fail',
+                        status: 'completed',
+                        completedAt: p.completedAt || p.createdAt,
+                        violationsCount: p.violations?.totalViolations || 0
                     })),
                     attendanceSummary: {
                         totalSessions: totalMarked,

@@ -165,9 +165,22 @@ router.get('/certificate/:attemptId', async (req, res) => {
 // Training Logs (Admin access)
 router.get('/training-logs', authorize(...ALL_ADMINS), getAdminTrainingLogs);
 
+const {
+    getAttemptScript,
+    downloadAttemptScript,
+    getUserActivityLogs,
+    downloadUserActivityCsv
+} = require('../controllers/submissionInspectController');
+
 // Unified Search User (Global Admin / Ops Admin: entire project; College Tab: college-scoped; Trainer: trainer's assigned batches)
 router.get('/search-users', authorize(...ALL_ADMINS, 'trainer'), searchPlatformUsers);
 router.get('/search-users/:entityType/:id', authorize(...ALL_ADMINS, 'trainer'), getUser360Profile);
+router.get('/search-users/:entityType/:id/activity', authorize(...ALL_ADMINS, 'trainer'), getUserActivityLogs);
+router.get('/search-users/:entityType/:id/activity/download', authorize(...ALL_ADMINS, 'trainer'), downloadUserActivityCsv);
+
+// Exam & Practice Submission Script Inspector + PDF/JSON Download
+router.get('/attempts/:attemptId/script', authorize(...ALL_ADMINS, 'trainer'), getAttemptScript);
+router.get('/attempts/:attemptId/download', authorize(...ALL_ADMINS, 'trainer'), downloadAttemptScript);
 
 // User Accounts Management (Super Admin & Ops Admin only)
 router.get('/users', authorize('super_admin', 'ops_admin'), getAdminUsers);

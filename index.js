@@ -501,6 +501,10 @@ io.on('connection', (socket) => {
     });
 });
 
+// Global Authenticated User Activity Tracking Middleware
+const { activityTrackingMiddleware } = require('./utils/activityLogger');
+app.use('/api', activityTrackingMiddleware);
+
 // Routes
 app.use('/api/auth', authLimiter, require('./routes/authRoutes'));
 app.use('/api/admin', require('./routes/adminRoutes'));
