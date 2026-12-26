@@ -44,6 +44,18 @@ const authorize = (...roles) => {
     };
 };
 
+// Gates exam, practice exam, and Question Bank management for trainers unless Admin enabled canManageExams
+const requireTrainerExamAccess = (req, res, next) => {
+    if (req.user && req.user.role === 'trainer' && !req.user.canManageExams) {
+        return res.status(403).json({
+            success: false,
+            code: 'TRAINER_EXAM_ACCESS_REQUIRED',
+            error: 'Exam & Question Bank management is not enabled for your trainer account. Please request permission from an Admin.'
+        });
+    }
+    return next();
+};
+
 const protectStudent = async (req, res, next) => {
     let token;
 
@@ -74,5 +86,5 @@ const protectStudent = async (req, res, next) => {
     }
 };
 
-module.exports = { protect, authorize, protectStudent };
+module.exports = { protect, authorize, requireTrainerExamAccess, protectStudent };
 

@@ -5,7 +5,7 @@ const materialUpload = multer({
     storage: multer.memoryStorage(),
     limits: { fileSize: 15 * 1024 * 1024 }
 });
-const { protect, authorize } = require('../middleware/authMiddleware');
+const { protect, authorize, requireTrainerExamAccess } = require('../middleware/authMiddleware');
 
 const { 
     getAssignedExams, 
@@ -49,7 +49,7 @@ router.post('/waiting-room/:key/resume', resumeSession);
 router.post('/waiting-room/:key/restart', restartSession);
 router.post('/waiting-room/:key/extra-time', addExtraTime);
 router.delete('/waiting-room/:key/attempts/:attemptId', resetStudentAttempt);
-router.post('/exams/:id/publish', publishTrainerExam);
+router.post('/exams/:id/publish', requireTrainerExamAccess, publishTrainerExam);
 
 // Daily Training Logs CRUD Routes
 router.post('/logs', createLog);

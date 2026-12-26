@@ -19,7 +19,7 @@ const {
     getStudentsByBatch, getStudentsByCollege, createStudent, importStudents, downloadTemplate, updateStudent, deleteStudent,
     parseStudentsExcel, importStudentsList, resetStudentPassword, searchPlatformUsers, getUser360Profile
 } = require('../controllers/studentController');
-const { protect, authorize } = require('../middleware/authMiddleware');
+const { protect, authorize, requireTrainerExamAccess } = require('../middleware/authMiddleware');
 const multer = require('multer');
 const upload = multer({ 
     storage: multer.memoryStorage(),
@@ -104,21 +104,21 @@ router.put('/trainers/:id', authorize(...ALL_ADMINS), updateTrainer);
 router.post('/trainers/:id/pdf', authorize(...ALL_ADMINS), upload.single('pdf'), uploadTrainerPdf);
 router.delete('/trainers/:id', authorize('super_admin', 'ops_admin'), deleteTrainer);
 
-// Exams (Shared with trainers)
-router.get('/exams/coding-template', authorize(...ALL_ADMINS, 'trainer'), downloadCodingExcelTemplate);
-router.post('/exams/coding-import/parse', authorize(...ALL_ADMINS, 'trainer'), upload.single('file'), parseCodingExcelImport);
+// Exams (Shared with trainers who have Admin-granted canManageExams permission)
+router.get('/exams/coding-template', authorize(...ALL_ADMINS, 'trainer'), requireTrainerExamAccess, downloadCodingExcelTemplate);
+router.post('/exams/coding-import/parse', authorize(...ALL_ADMINS, 'trainer'), requireTrainerExamAccess, upload.single('file'), parseCodingExcelImport);
 router.get('/exams', authorize(...ALL_ADMINS, 'trainer'), getExams);
 router.get('/exams/:id', authorize(...ALL_ADMINS, 'trainer'), getExamById);
-router.post('/exams', authorize(...ALL_ADMINS, 'trainer'), createExam);
-router.put('/exams/:id', authorize(...ALL_ADMINS, 'trainer'), updateExam);
-router.post('/exams/:id/publish', authorize(...ALL_ADMINS, 'trainer'), publishExam);
-router.post('/exams/:id/unpublish', authorize(...ALL_ADMINS, 'trainer'), unpublishExam);
-router.post('/exams/:id/clone', authorize(...ALL_ADMINS, 'trainer'), cloneExam);
-router.post('/exams/parse-document', authorize(...ALL_ADMINS, 'trainer'), upload.single('document'), parseDocument);
-router.post('/exams/bulk-import', authorize(...ALL_ADMINS, 'trainer'), upload.single('file'), bulkImportQuestions);
-router.post('/exams/bulk-import/parse', authorize(...ALL_ADMINS, 'trainer'), upload.single('file'), parseQuestionsExcel);
+router.post('/exams', authorize(...ALL_ADMINS, 'trainer'), requireTrainerExamAccess, createExam);
+router.put('/exams/:id', authorize(...ALL_ADMINS, 'trainer'), requireTrainerExamAccess, updateExam);
+router.post('/exams/:id/publish', authorize(...ALL_ADMINS, 'trainer'), requireTrainerExamAccess, publishExam);
+router.post('/exams/:id/unpublish', authorize(...ALL_ADMINS, 'trainer'), requireTrainerExamAccess, unpublishExam);
+router.post('/exams/:id/clone', authorize(...ALL_ADMINS, 'trainer'), requireTrainerExamAccess, cloneExam);
+router.post('/exams/parse-document', authorize(...ALL_ADMINS, 'trainer'), requireTrainerExamAccess, upload.single('document'), parseDocument);
+router.post('/exams/bulk-import', authorize(...ALL_ADMINS, 'trainer'), requireTrainerExamAccess, upload.single('file'), bulkImportQuestions);
+router.post('/exams/bulk-import/parse', authorize(...ALL_ADMINS, 'trainer'), requireTrainerExamAccess, upload.single('file'), parseQuestionsExcel);
 router.get('/allotments', authorize(...ALL_ADMINS, 'trainer'), getAllotments);
-router.delete('/exams/:id', authorize(...ALL_ADMINS, 'trainer'), deleteExam);
+router.delete('/exams/:id', authorize(...ALL_ADMINS, 'trainer'), requireTrainerExamAccess, deleteExam);
 
 
 

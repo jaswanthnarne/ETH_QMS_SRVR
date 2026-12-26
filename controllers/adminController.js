@@ -419,7 +419,7 @@ exports.getTrainers = async (req, res) => {
 
 exports.createTrainer = async (req, res) => {
     try {
-        let { password, collegeId, assignedColleges, assignedCourses, firstName, lastName, phone, employeeId, classroomLocation } = req.body;
+        let { password, collegeId, assignedColleges, assignedCourses, firstName, lastName, phone, employeeId, classroomLocation, canManageExams } = req.body;
         
         if (req.user.role === 'college_admin') {
             collegeId = req.user.collegeId;
@@ -493,6 +493,7 @@ exports.createTrainer = async (req, res) => {
             assignedColleges: assignedColleges || [],
             assignedCourses: assignedCourses || [],
             classroomLocations: [],
+            canManageExams: Boolean(canManageExams),
             username: employeeId || phone // Default to employeeId, fallback to phone
         });
 
@@ -693,6 +694,10 @@ exports.updateTrainer = async (req, res) => {
             }
         }
 
+        if (updateData.canManageExams !== undefined) {
+            updateData.canManageExams = Boolean(updateData.canManageExams);
+        }
+
         const trainer = await User.findByIdAndUpdate(id, updateData, {
             new: true,
             runValidators: false
@@ -700,7 +705,21 @@ exports.updateTrainer = async (req, res) => {
 
         if (!trainer) return res.status(404).json({ success: false, error: 'Trainer not found' });
 
-        emitDataUpdated(req, 'trainers', 'update', { id: trainer._id, name: `${trainer.firstName} ${trainer.lastName}`.trim() || trainer.phone });
+        if (updateData.canManageExams !== undefined && Boolean(trainerCheck.canManageExams) !== Boolean(trainer.canManageExams)) {
+            await logAudit(
+                req,
+                trainer.canManageExams ? 'GRANT_TRAINER_EXAM_ACCESS' : 'REVOKE_TRAINER_EXAM_ACCESS',
+                'User',
+                trainer._id,
+                `${trainer.firstName || ''} ${trainer.lastName || ''}`.trim() || trainer.phone
+            );
+        }
+
+        emitDataUpdated(req, 'trainers', 'update', {
+            id: trainer._id,
+            name: `${trainer.firstName} ${trainer.lastName}`.trim() || trainer.phone,
+            canManageExams: Boolean(trainer.canManageExams)
+        });
         res.json({ success: true, data: trainer });
     } catch (error) {
         res.status(400).json({ success: false, error: error.message });

@@ -490,6 +490,19 @@ exports.startAttempt = async (req, res) => {
                 if (cid) baseMatch.collegeId = cid;
                 const crId = toOid(dbp.sourceCourseId || exam.courseId);
                 if (crId) baseMatch.courseId = crId;
+                if (dbp.sourceBankName && String(dbp.sourceBankName).trim()) {
+                    const bn = String(dbp.sourceBankName).trim();
+                    if (bn === 'Default Question Bank') {
+                        baseMatch.$or = [
+                            { bankName: bn },
+                            { bankName: { $exists: false } },
+                            { bankName: null },
+                            { bankName: '' }
+                        ];
+                    } else {
+                        baseMatch.bankName = bn;
+                    }
+                }
                 if (Array.isArray(dbp.selectedModules) && dbp.selectedModules.length > 0) {
                     baseMatch.moduleNumber = { $in: dbp.selectedModules.map(Number).filter((n) => n >= 1) };
                 }

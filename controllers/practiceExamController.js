@@ -151,7 +151,9 @@ const protectPracticeActor = async (req, res, next) => {
             }
             req.actorType = 'staff';
             req.user = user;
-            req.canManagePractice = PRACTICE_ADMIN_ROLES.includes(user.role);
+            req.canManagePractice =
+                PRACTICE_ADMIN_ROLES.includes(user.role) ||
+                (user.role === 'trainer' && Boolean(user.canManageExams));
             return next();
         }
 
@@ -180,7 +182,7 @@ const requirePracticeAdmin = (req, res, next) => {
     if (!req.canManagePractice) {
         return res.status(403).json({
             success: false,
-            error: 'Only Admin and Ops Admin accounts can manage Practice Exams.'
+            error: 'Only Admins or Trainers with Exam Management permission can manage Practice Exams.'
         });
     }
     return next();
@@ -225,6 +227,81 @@ const isEntityAllowedForStudent = (entity, student, fallbackParent = null) => {
         }
         if (colleges && colleges.length > 0) {
             return colleges.some((c) => idStr(c) === studentCollege);
+        }
+        return false;
+    }
+
+    return true;
+};
+
+/* ─────────────────── Trainer Strict Batch-Only Scope Helper ─────────────────── */
+const getTrainerBatchScope = async (user) => {
+    const batches = await Batch.find({ trainerId: user._id })
+        .select('_id batchName collegeId department program status')
+        .populate('collegeId', 'name code')
+        .sort({ batchName: 1 })
+        .lean();
+
+    const batchObjectIds = batches.map((b) => b._id);
+    const batchIdSet = new Set(batches.map((b) => String(b._id)));
+
+    const collegeIdSet = new Set();
+    batches.forEach((b) => {
+        const cid = idStr(b.collegeId);
+        if (cid) collegeIdSet.add(cid);
+    });
+    if (collegeIdSet.size === 0) {
+        if (user.collegeId) collegeIdSet.add(String(user.collegeId));
+        (user.assignedColleges || []).forEach((c) => c && collegeIdSet.add(idStr(c)));
+    }
+
+    const students =
+        batchObjectIds.length > 0
+            ? await Student.find({ batchId: { $in: batchObjectIds } }).select('_id').lean()
+            : [];
+    const studentObjectIds = students.map((s) => s._id);
+    const studentIdSet = new Set(studentObjectIds.map((id) => String(id)));
+
+    return {
+        batches,
+        batchObjectIds,
+        batchIdSet,
+        collegeIds: [...collegeIdSet],
+        studentObjectIds,
+        studentIdSet
+    };
+};
+
+const isEntityVisibleToTrainerBatches = (entity, trainerScope, trainerUser, canManage, fallbackParent = null) => {
+    if (!entity) return false;
+    if (entity.createdBy && String(entity.createdBy) === String(trainerUser._id)) {
+        return true;
+    }
+    if (!canManage && entity.isHidden) return false;
+
+    let scope = entity.targetScope || 'global';
+    let colleges = entity.targetColleges || [];
+    let batches = entity.targetBatches || [];
+
+    if (scope === 'inherit' && fallbackParent) {
+        scope = fallbackParent.targetScope || 'global';
+        colleges = fallbackParent.targetColleges || [];
+        batches = fallbackParent.targetBatches || [];
+    }
+
+    if (scope === 'global' || scope === 'inherit') return true;
+
+    if (scope === 'college') {
+        if (!colleges || colleges.length === 0) return true;
+        return colleges.some((c) => trainerScope.collegeIds.includes(idStr(c)));
+    }
+
+    if (scope === 'batches') {
+        if (batches && batches.length > 0) {
+            return batches.some((b) => trainerScope.batchIdSet.has(idStr(b)));
+        }
+        if (colleges && colleges.length > 0) {
+            return colleges.some((c) => trainerScope.collegeIds.includes(idStr(c)));
         }
         return false;
     }
@@ -734,6 +811,23 @@ const parseExcelQuestions = async (req, res) => {
 const getTargetingOptions = async (req, res) => {
     try {
         const isCollegeAdmin = req.user?.role === 'college_admin' && req.user?.collegeId;
+        const isScopedTrainer = req.user?.role === 'trainer';
+
+        if (isScopedTrainer) {
+            const trainerScope = await getTrainerBatchScope(req.user);
+            const collegeFilter =
+                trainerScope.collegeIds.length > 0 ? { _id: { $in: trainerScope.collegeIds } } : { _id: null };
+            const colleges = await College.find(collegeFilter).select('name code').sort({ name: 1 }).lean();
+
+            return res.json({
+                success: true,
+                colleges,
+                batches: trainerScope.batches,
+                isCollegeAdmin: trainerScope.collegeIds.length <= 1,
+                assignedCollegeId: trainerScope.collegeIds.length === 1 ? trainerScope.collegeIds[0] : null
+            });
+        }
+
         const collegeFilter = isCollegeAdmin ? { _id: req.user.collegeId } : {};
         const batchFilter = isCollegeAdmin ? { collegeId: req.user.collegeId } : {};
 
@@ -764,7 +858,43 @@ const getAdminOverview = async (req, res) => {
     try {
         await ensureStarterPracticeData();
 
-        const [categories, exams, attemptStats] = await Promise.all([
+        const isTrainer = req.actorType === 'staff' && req.user?.role === 'trainer';
+        const isCollegeAdmin = req.actorType === 'staff' && req.user?.role === 'college_admin' && req.user?.collegeId;
+        const queryCollegeId = req.query.collegeId ? toObjId(req.query.collegeId) : null;
+
+        let trainerScope = null;
+        let attemptMatch = null;
+
+        if (isTrainer) {
+            trainerScope = await getTrainerBatchScope(req.user);
+            if (trainerScope.batchObjectIds.length > 0 || trainerScope.studentObjectIds.length > 0) {
+                attemptMatch = {
+                    $or: [
+                        ...(trainerScope.batchObjectIds.length > 0 ? [{ batchId: { $in: trainerScope.batchObjectIds } }] : []),
+                        ...(trainerScope.studentObjectIds.length > 0 ? [{ studentId: { $in: trainerScope.studentObjectIds } }] : [])
+                    ]
+                };
+            }
+        } else if (isCollegeAdmin) {
+            attemptMatch = { collegeId: toObjId(req.user.collegeId) };
+        } else if (queryCollegeId) {
+            attemptMatch = { collegeId: queryCollegeId };
+        }
+
+        const attemptPipeline = [];
+        if (attemptMatch) {
+            attemptPipeline.push({ $match: attemptMatch });
+        }
+        attemptPipeline.push({
+            $group: {
+                _id: '$practiceExamId',
+                totalAttempts: { $sum: 1 },
+                uniqueStudents: { $addToSet: '$studentId' },
+                avgPercentage: { $avg: '$percentage' }
+            }
+        });
+
+        const [rawCategories, rawExams, attemptStats] = await Promise.all([
             PracticeCategory.find()
                 .populate('targetColleges', 'name code')
                 .populate('targetBatches', 'batchName collegeId')
@@ -776,17 +906,32 @@ const getAdminOverview = async (req, res) => {
                 .populate('targetBatches', 'batchName collegeId')
                 .sort({ seriesNumber: 1, chapterNumber: 1, createdAt: 1 })
                 .lean(),
-            PracticeAttempt.aggregate([
-                {
-                    $group: {
-                        _id: '$practiceExamId',
-                        totalAttempts: { $sum: 1 },
-                        uniqueStudents: { $addToSet: '$studentId' },
-                        avgPercentage: { $avg: '$percentage' }
-                    }
-                }
-            ])
+            isTrainer && !attemptMatch
+                ? Promise.resolve([])
+                : PracticeAttempt.aggregate(attemptPipeline)
         ]);
+
+        const categories = isTrainer
+            ? rawCategories.filter((cat) =>
+                  isEntityVisibleToTrainerBatches(cat, trainerScope, req.user, Boolean(req.canManagePractice))
+              )
+            : rawCategories;
+
+        const visibleCatMap = new Map(categories.map((c) => [String(c._id), c]));
+
+        const exams = isTrainer
+            ? rawExams.filter((ex) => {
+                  const parentCat = visibleCatMap.get(String(ex.categoryId));
+                  if (!parentCat) return false;
+                  return isEntityVisibleToTrainerBatches(
+                      ex,
+                      trainerScope,
+                      req.user,
+                      Boolean(req.canManagePractice),
+                      parentCat
+                  );
+              })
+            : rawExams;
 
         const statMap = new Map(
             attemptStats.map((s) => [
@@ -850,6 +995,8 @@ const getAdminOverview = async (req, res) => {
         res.json({
             success: true,
             canManage: Boolean(req.canManagePractice),
+            isTrainerScoped: isTrainer,
+            scopedBatches: isTrainer ? trainerScope.batches : [],
             categories: enrichedCategories,
             exams: enrichedExams
         });
@@ -1349,6 +1496,19 @@ const startPracticeExam = async (req, res) => {
             if (cid) baseMatch.collegeId = cid;
             const crId = toObjId(dbp.sourceCourseId);
             if (crId) baseMatch.courseId = crId;
+            if (dbp.sourceBankName && String(dbp.sourceBankName).trim()) {
+                const bn = String(dbp.sourceBankName).trim();
+                if (bn === 'Default Question Bank') {
+                    baseMatch.$or = [
+                        { bankName: bn },
+                        { bankName: { $exists: false } },
+                        { bankName: null },
+                        { bankName: '' }
+                    ];
+                } else {
+                    baseMatch.bankName = bn;
+                }
+            }
             if (Array.isArray(dbp.selectedModules) && dbp.selectedModules.length > 0) {
                 baseMatch.moduleNumber = { $in: dbp.selectedModules.map(Number).filter((n) => n >= 1) };
             }
@@ -1750,17 +1910,310 @@ const submitPracticeExam = async (req, res) => {
     }
 };
 
+/* ─────────────────── GET /api/practice-exams/admin/results (+ /:examId/results) ─────────────────── */
+const collectScopedPracticeResults = async (req) => {
+    if (req.actorType !== 'staff' || !req.user) {
+        return { status: 403, error: 'Staff authentication required.' };
+    }
+
+    const isTrainer = req.user.role === 'trainer';
+    const isCollegeAdmin = req.user.role === 'college_admin' && req.user.collegeId;
+    const examId = req.params.examId || req.query.examId || '';
+    const categoryId = req.query.categoryId || '';
+    const requestedBatchId = req.query.batchId || '';
+    const requestedCollegeId = req.query.collegeId || '';
+    const statusFilter = String(req.query.status || 'all').toLowerCase();
+    const searchQ = String(req.query.search || '').trim().toLowerCase();
+
+    const filter = {};
+    if (examId) {
+        const oid = toObjId(examId);
+        if (!oid) return { status: 400, error: 'Invalid practice exam ID.' };
+        filter.practiceExamId = oid;
+    }
+    if (categoryId) {
+        const cid = toObjId(categoryId);
+        if (cid) filter.categoryId = cid;
+    }
+    if (statusFilter === 'passed') filter.passed = true;
+    else if (statusFilter === 'failed') filter.passed = false;
+
+    let availableBatches = [];
+
+    if (isTrainer) {
+        const trainerScope = await getTrainerBatchScope(req.user);
+        availableBatches = trainerScope.batches;
+
+        if (trainerScope.batchObjectIds.length === 0) {
+            return {
+                status: 200,
+                isTrainerScoped: true,
+                availableBatches: [],
+                summary: {
+                    totalAttempts: 0,
+                    uniqueStudents: 0,
+                    passedCount: 0,
+                    failedCount: 0,
+                    passRate: 0,
+                    avgPercentage: 0,
+                    highestPercentage: 0
+                },
+                data: []
+            };
+        }
+
+        if (requestedBatchId && requestedBatchId !== 'all') {
+            if (!trainerScope.batchIdSet.has(String(requestedBatchId))) {
+                return {
+                    status: 403,
+                    error: 'Unauthorized: You can only view practice exam results for your own assigned batches.'
+                };
+            }
+            const targetBatchOid = toObjId(requestedBatchId);
+            const batchStudents = await Student.find({ batchId: targetBatchOid }).select('_id').lean();
+            const batchStudentOids = batchStudents.map((s) => s._id);
+            filter.$or = [
+                { batchId: targetBatchOid },
+                ...(batchStudentOids.length > 0 ? [{ studentId: { $in: batchStudentOids } }] : [])
+            ];
+        } else {
+            filter.$or = [
+                { batchId: { $in: trainerScope.batchObjectIds } },
+                ...(trainerScope.studentObjectIds.length > 0
+                    ? [{ studentId: { $in: trainerScope.studentObjectIds } }]
+                    : [])
+            ];
+        }
+    } else if (isCollegeAdmin) {
+        filter.collegeId = toObjId(req.user.collegeId);
+        availableBatches = await Batch.find({ collegeId: req.user.collegeId })
+            .select('_id batchName collegeId department program')
+            .populate('collegeId', 'name code')
+            .sort({ batchName: 1 })
+            .lean();
+        if (requestedBatchId && requestedBatchId !== 'all') {
+            const bid = toObjId(requestedBatchId);
+            if (bid) filter.batchId = bid;
+        }
+    } else {
+        const batchQuery = {};
+        if (requestedCollegeId && requestedCollegeId !== 'all') {
+            const cid = toObjId(requestedCollegeId);
+            if (cid) {
+                filter.collegeId = cid;
+                batchQuery.collegeId = cid;
+            }
+        }
+        if (requestedBatchId && requestedBatchId !== 'all') {
+            const bid = toObjId(requestedBatchId);
+            if (bid) filter.batchId = bid;
+        }
+        availableBatches = await Batch.find(batchQuery)
+            .select('_id batchName collegeId department program')
+            .populate('collegeId', 'name code')
+            .sort({ batchName: 1 })
+            .lean();
+    }
+
+    const rawAttempts = await PracticeAttempt.find(filter)
+        .select('-answers')
+        .populate({
+            path: 'studentId',
+            select: 'name rollNumber email department batchId',
+            populate: { path: 'batchId', select: 'batchName' }
+        })
+        .populate('batchId', 'batchName department')
+        .populate('collegeId', 'name code')
+        .populate('practiceExamId', 'title examType seriesNumber chapterNumber passingPercentage')
+        .populate('categoryId', 'name')
+        .sort({ completedAt: -1, createdAt: -1 })
+        .limit(500)
+        .lean();
+
+    let rows = rawAttempts.map((a) => {
+        const resolvedBatchName =
+            a.batchId?.batchName || a.studentId?.batchId?.batchName || 'Unassigned';
+        const resolvedBatchId = idStr(a.batchId) || idStr(a.studentId?.batchId) || '';
+        return {
+            _id: a._id,
+            practiceExamId: idStr(a.practiceExamId),
+            examTitle: a.practiceExamId?.title || 'Practice Exam',
+            examType: a.practiceExamId?.examType || 'practice_series',
+            categoryId: idStr(a.categoryId),
+            categoryName: a.categoryId?.name || 'General',
+            studentId: idStr(a.studentId),
+            studentName: a.studentId?.name || 'Student',
+            rollNumber: a.studentId?.rollNumber || '—',
+            studentEmail: a.studentId?.email || '',
+            department: a.studentId?.department || a.batchId?.department || '',
+            batchId: resolvedBatchId,
+            batchName: resolvedBatchName,
+            collegeName: a.collegeId?.name || '',
+            collegeCode: a.collegeId?.code || '',
+            attemptNumber: a.attemptNumber || 1,
+            score: Number(a.score || 0),
+            totalMarks: Number(a.totalMarks || 0),
+            percentage: Number(a.percentage || 0),
+            correctCount: Number(a.correctCount || 0),
+            wrongCount: Number(a.wrongCount || 0),
+            skippedCount: Number(a.skippedCount || 0),
+            timeTakenSeconds: Number(a.timeTakenSeconds || 0),
+            passed: Boolean(a.passed),
+            isDynamicRandomPaper: Boolean(a.isDynamicRandomPaper),
+            violationsCount: Number(a.violations?.totalViolations || 0),
+            completedAt: a.completedAt || a.createdAt
+        };
+    });
+
+    if (searchQ) {
+        rows = rows.filter(
+            (r) =>
+                r.studentName.toLowerCase().includes(searchQ) ||
+                r.rollNumber.toLowerCase().includes(searchQ) ||
+                r.studentEmail.toLowerCase().includes(searchQ) ||
+                r.examTitle.toLowerCase().includes(searchQ) ||
+                r.batchName.toLowerCase().includes(searchQ) ||
+                r.categoryName.toLowerCase().includes(searchQ)
+        );
+    }
+
+    const totalAttempts = rows.length;
+    const uniqueStudents = new Set(rows.map((r) => r.studentId).filter(Boolean)).size;
+    const passedCount = rows.filter((r) => r.passed).length;
+    const failedCount = totalAttempts - passedCount;
+    const passRate = totalAttempts > 0 ? Number(((passedCount / totalAttempts) * 100).toFixed(1)) : 0;
+    const avgPercentage =
+        totalAttempts > 0
+            ? Number((rows.reduce((sum, r) => sum + r.percentage, 0) / totalAttempts).toFixed(1))
+            : 0;
+    const highestPercentage =
+        totalAttempts > 0 ? Math.max(...rows.map((r) => r.percentage)) : 0;
+
+    return {
+        status: 200,
+        isTrainerScoped: isTrainer,
+        availableBatches,
+        summary: {
+            totalAttempts,
+            uniqueStudents,
+            passedCount,
+            failedCount,
+            passRate,
+            avgPercentage,
+            highestPercentage
+        },
+        data: rows
+    };
+};
+
+const getPracticeExamResults = async (req, res) => {
+    try {
+        const result = await collectScopedPracticeResults(req);
+        if (result.status !== 200) {
+            return res.status(result.status).json({ success: false, error: result.error });
+        }
+        return res.json({
+            success: true,
+            isTrainerScoped: result.isTrainerScoped,
+            availableBatches: result.availableBatches,
+            summary: result.summary,
+            data: result.data
+        });
+    } catch (err) {
+        console.error('getPracticeExamResults error:', err);
+        return res.status(500).json({ success: false, error: 'Failed to load practice exam results' });
+    }
+};
+
+const exportPracticeExamResultsCsv = async (req, res) => {
+    try {
+        const result = await collectScopedPracticeResults(req);
+        if (result.status !== 200) {
+            return res.status(result.status).json({ success: false, error: result.error });
+        }
+
+        const csvEscape = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+        const header = [
+            'Student Name',
+            'Roll Number',
+            'Batch',
+            'Category',
+            'Practice Exam',
+            'Attempt #',
+            'Score',
+            'Total Marks',
+            'Percentage (%)',
+            'Status',
+            'Correct',
+            'Wrong',
+            'Skipped',
+            'Time Taken (sec)',
+            'Violations',
+            'Completed At'
+        ].join(',');
+
+        const lines = result.data.map((r) =>
+            [
+                r.studentName,
+                r.rollNumber,
+                r.batchName,
+                r.categoryName,
+                r.examTitle,
+                r.attemptNumber,
+                r.score,
+                r.totalMarks,
+                r.percentage,
+                r.passed ? 'Passed' : 'Needs Improvement',
+                r.correctCount,
+                r.wrongCount,
+                r.skippedCount,
+                r.timeTakenSeconds,
+                r.violationsCount,
+                r.completedAt ? new Date(r.completedAt).toLocaleString('en-IN') : ''
+            ]
+                .map(csvEscape)
+                .join(',')
+        );
+
+        const csv = [header, ...lines].join('\r\n');
+        res.set({
+            'Content-Type': 'text/csv; charset=utf-8',
+            'Content-Disposition': 'attachment; filename="Practice_Exam_Results.csv"'
+        });
+        return res.send(csv);
+    } catch (err) {
+        console.error('exportPracticeExamResultsCsv error:', err);
+        return res.status(500).json({ success: false, error: 'Failed to export practice exam results' });
+    }
+};
+
 /* ─────────────────── GET /api/practice-exams/attempts/:attemptId/review ─────────────────── */
 const getPracticeAttemptReview = async (req, res) => {
     try {
         const attempt = await PracticeAttempt.findById(req.params.attemptId)
             .populate('practiceExamId', 'title examType chapterName durationMinutes passingPercentage settings')
+            .populate('studentId', 'name rollNumber email batchId')
+            .populate('batchId', 'batchName')
             .lean();
         if (!attempt) {
             return res.status(404).json({ success: false, error: 'Practice attempt not found.' });
         }
-        if (req.actorType === 'student' && String(attempt.studentId) !== String(req.student._id)) {
+        if (req.actorType === 'student' && String(attempt.studentId?._id || attempt.studentId) !== String(req.student._id)) {
             return res.status(403).json({ success: false, error: 'Unauthorized to view this attempt.' });
+        }
+        if (req.actorType === 'staff' && req.user?.role === 'trainer') {
+            const trainerScope = await getTrainerBatchScope(req.user);
+            const attemptBatchId = idStr(attempt.batchId) || idStr(attempt.studentId?.batchId);
+            const attemptStudentId = idStr(attempt.studentId);
+            const inTrainerBatch =
+                (attemptBatchId && trainerScope.batchIdSet.has(attemptBatchId)) ||
+                (attemptStudentId && trainerScope.studentIdSet.has(attemptStudentId));
+            if (!inTrainerBatch) {
+                return res.status(403).json({
+                    success: false,
+                    error: 'Unauthorized: You can only inspect practice exam attempts from your assigned batches.'
+                });
+            }
         }
         res.json({ success: true, attempt });
     } catch (err) {
@@ -1777,6 +2230,8 @@ module.exports = {
     getTargetingOptions,
     getAdminOverview,
     getAdminPracticeExamById,
+    getPracticeExamResults,
+    exportPracticeExamResultsCsv,
     createCategory,
     updateCategory,
     deleteCategory,

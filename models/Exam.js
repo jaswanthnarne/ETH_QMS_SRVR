@@ -95,6 +95,7 @@ const examSchema = new mongoose.Schema({
         sourceCollegeId: { type: mongoose.Schema.Types.ObjectId, ref: 'College', default: null },
         sourceCourseId: { type: mongoose.Schema.Types.ObjectId, ref: 'Course', default: null },
         sourceCourseName: { type: String, default: '' },
+        sourceBankName: { type: String, default: '' },
         selectedModules: { type: [Number], default: [] },
         programmingMode: {
             type: String,
@@ -125,6 +126,7 @@ const examSchema = new mongoose.Schema({
         sourceCollegeId: { type: mongoose.Schema.Types.ObjectId, ref: 'College', default: null },
         sourceCourseId: { type: mongoose.Schema.Types.ObjectId, ref: 'Course', default: null },
         sourceCourseName: { type: String, default: '' },
+        sourceBankName: { type: String, default: '' },
         selectedModules: { type: [Number], default: [] },
         objectiveCategories: {
             type: [String],

@@ -68,6 +68,10 @@ const userSchema = new mongoose.Schema({
         }
     }],
     pdfUrl: String,
+    canManageExams: {
+        type: Boolean,
+        default: false
+    },
     isActive: {
         type: Boolean,
         default: true

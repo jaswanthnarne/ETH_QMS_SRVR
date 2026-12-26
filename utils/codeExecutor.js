@@ -150,7 +150,7 @@ const runProcess = (cmd, args, { cwd, stdin = '', timeoutMs = 4000, maxBytes = 2
                 stdout += chunk.toString('utf8');
             } else if (!killed) {
                 killed = true;
-                try { child.kill('SIGKILL'); } catch {}
+                try { child.kill('SIGKILL'); } catch { }
             }
         });
 
@@ -456,8 +456,8 @@ const normalizeCodingDetails = (raw = {}) => {
         mode === 'all'
             ? [...SUPPORTED_LANGUAGES]
             : (Array.isArray(raw?.allowedLanguages) ? raw.allowedLanguages : [])
-                  .map((l) => String(l).toLowerCase().trim())
-                  .filter((l, idx, arr) => SUPPORTED_LANGUAGES.includes(l) && arr.indexOf(l) === idx);
+                .map((l) => String(l).toLowerCase().trim())
+                .filter((l, idx, arr) => SUPPORTED_LANGUAGES.includes(l) && arr.indexOf(l) === idx);
 
     if (allowed.length === 0) {
         allowed = [...SUPPORTED_LANGUAGES];
@@ -474,8 +474,8 @@ const normalizeCodingDetails = (raw = {}) => {
             typeof providedStarter === 'string' && providedStarter.length > 0
                 ? providedStarter
                 : raw?.initialCode && lang === defaultLanguage
-                  ? raw.initialCode
-                  : DEFAULT_STARTER_CODES[lang];
+                    ? raw.initialCode
+                    : DEFAULT_STARTER_CODES[lang];
 
         const providedSolution = raw?.solutionCodes && typeof raw.solutionCodes === 'object' ? raw.solutionCodes[lang] : undefined;
         solutionCodes[lang] = typeof providedSolution === 'string' ? providedSolution : '';
@@ -483,13 +483,13 @@ const normalizeCodingDetails = (raw = {}) => {
 
     const testCases = Array.isArray(raw?.testCases)
         ? raw.testCases
-              .filter((tc) => tc && (String(tc.input ?? '').trim() !== '' || String(tc.expectedOutput ?? '').trim() !== ''))
-              .map((tc) => ({
-                  input: String(tc.input ?? ''),
-                  expectedOutput: String(tc.expectedOutput ?? ''),
-                  isHidden: Boolean(tc.isHidden),
-                  explanation: String(tc.explanation || '').trim()
-              }))
+            .filter((tc) => tc && (String(tc.input ?? '').trim() !== '' || String(tc.expectedOutput ?? '').trim() !== ''))
+            .map((tc) => ({
+                input: String(tc.input ?? ''),
+                expectedOutput: String(tc.expectedOutput ?? ''),
+                isHidden: Boolean(tc.isHidden),
+                explanation: String(tc.explanation || '').trim()
+            }))
         : [];
 
     return {

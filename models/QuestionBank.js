@@ -12,6 +12,12 @@ const questionBankSchema = new mongoose.Schema({
         ref: 'Course',
         required: [true, 'Course is required']
     },
+    bankName: {
+        type: String,
+        trim: true,
+        default: 'Default Question Bank',
+        index: true
+    },
     moduleNumber: {
         type: Number,
         default: 1,
@@ -137,6 +143,7 @@ const questionBankSchema = new mongoose.Schema({
 });
 
 // Indexes for efficient filtering & cross-college queries
+questionBankSchema.index({ collegeId: 1, courseId: 1, bankName: 1, moduleNumber: 1, type: 1 });
 questionBankSchema.index({ collegeId: 1, courseId: 1, moduleNumber: 1, type: 1 });
 questionBankSchema.index({ collegeId: 1, subject: 1 });
 questionBankSchema.index({ courseId: 1 });

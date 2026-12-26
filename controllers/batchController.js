@@ -136,14 +136,8 @@ exports.getBatches = async (req, res) => {
         let filter = {};
         if (req.user.role === 'trainer') {
             filter.trainerId = req.user._id;
-            if (collegeId && mongoose.Types.ObjectId.isValid(collegeId)) {
+            if (collegeId && collegeId !== 'all' && mongoose.Types.ObjectId.isValid(collegeId)) {
                 filter.collegeId = collegeId;
-            } else {
-                const collegesList = [
-                    ...(req.user.collegeId ? [req.user.collegeId] : []),
-                    ...(Array.isArray(req.user.assignedColleges) ? req.user.assignedColleges : [])
-                ];
-                filter.collegeId = { $in: collegesList };
             }
         } else {
             const isRegionalRole = ['regional_manager', 'asst_rm'].includes(req.user.role);
@@ -152,7 +146,7 @@ exports.getBatches = async (req, res) => {
                 ...(Array.isArray(req.user.assignedColleges) ? req.user.assignedColleges : [])
             ].map(id => id.toString()) : [];
 
-            if (collegeId && mongoose.Types.ObjectId.isValid(collegeId)) {
+            if (collegeId && collegeId !== 'all' && mongoose.Types.ObjectId.isValid(collegeId)) {
                 if (isRegionalRole && !collegesList.includes(collegeId.toString())) {
                     return res.status(403).json({ success: false, error: 'Unauthorized: Action out of assigned regional scope' });
                 }
@@ -163,12 +157,43 @@ exports.getBatches = async (req, res) => {
         }
 
         const batches = await Batch.find(filter)
-            .populate('collegeId', 'name')
-            .populate('courseId', 'name code')
+            .populate('collegeId', 'name code')
+            .populate('courseId', 'name code description duration modulesCount program syllabusUrl materials')
             .populate('trainerId', 'firstName lastName username employeeId')
-            .sort({ createdAt: -1 });
+            .sort({ createdAt: -1 })
+            .lean();
 
-        res.json({ success: true, count: batches.length, data: batches });
+        // Attach live student counts & classroom location meta per batch
+        const batchIds = batches.map((b) => b._id);
+        const [studentCountsAgg, courseMaps] = await Promise.all([
+            batchIds.length > 0
+                ? Student.aggregate([
+                      { $match: { batchId: { $in: batchIds } } },
+                      { $group: { _id: '$batchId', count: { $sum: 1 } } }
+                  ])
+                : Promise.resolve([]),
+            req.user.role === 'trainer'
+                ? TrainerCourseMap.find({ trainerId: req.user._id, status: 'active' })
+                      .select('collegeId courseId classroomLocation')
+                      .lean()
+                : Promise.resolve([])
+        ]);
+
+        const countMap = new Map(studentCountsAgg.map((r) => [String(r._id), r.count]));
+        const locMap = new Map(
+            courseMaps.map((m) => [`${String(m.collegeId)}_${String(m.courseId)}`, m.classroomLocation || ''])
+        );
+
+        const enriched = batches.map((b) => {
+            const key = `${String(b.collegeId?._id || b.collegeId)}_${String(b.courseId?._id || b.courseId)}`;
+            return {
+                ...b,
+                liveStudentCount: countMap.get(String(b._id)) ?? b.studentCount ?? 0,
+                classroomLocation: locMap.get(key) || ''
+            };
+        });
+
+        res.json({ success: true, count: enriched.length, data: enriched });
     } catch (error) {
         res.status(500).json({ success: false, error: error.message });
     }
@@ -180,25 +205,41 @@ exports.getBatches = async (req, res) => {
 exports.getBatchById = async (req, res) => {
     try {
         const batch = await Batch.findById(req.params.id)
-            .populate('collegeId', 'name')
-            .populate('courseId', 'name code program')
-            .populate('trainerId', 'firstName lastName employeeId phone');
+            .populate('collegeId', 'name code')
+            .populate('courseId', 'name code description duration modulesCount program syllabusUrl materials')
+            .populate('trainerId', 'firstName lastName employeeId phone')
+            .lean();
         if (!batch) {
             return res.status(404).json({ success: false, error: 'Batch not found' });
         }
 
         if (req.user.role === 'trainer') {
+            const isAssignedTrainer = String(batch.trainerId?._id || batch.trainerId || '') === String(req.user._id);
             const collegesList = [
                 ...(req.user.collegeId ? [req.user.collegeId.toString()] : []),
                 ...(Array.isArray(req.user.assignedColleges) ? req.user.assignedColleges.map(c => c.toString()) : [])
             ];
             const batchCollegeId = batch.collegeId?._id?.toString() || batch.collegeId?.toString();
-            if (!collegesList.includes(batchCollegeId)) {
+            if (!isAssignedTrainer && !collegesList.includes(batchCollegeId)) {
                 return res.status(403).json({ success: false, error: 'Not authorized to view this batch metadata' });
             }
         }
 
-        res.json({ success: true, data: batch });
+        // Attach classroom location if mapped for this trainer + course + college
+        let classroomLocation = '';
+        if (batch.trainerId && batch.courseId && batch.collegeId) {
+            const mapping = await TrainerCourseMap.findOne({
+                trainerId: batch.trainerId._id || batch.trainerId,
+                collegeId: batch.collegeId._id || batch.collegeId,
+                courseId: batch.courseId._id || batch.courseId,
+                status: 'active'
+            })
+                .select('classroomLocation')
+                .lean();
+            classroomLocation = mapping?.classroomLocation || '';
+        }
+
+        res.json({ success: true, data: { ...batch, classroomLocation } });
     } catch (error) {
         res.status(500).json({ success: false, error: error.message });
     }

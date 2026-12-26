@@ -523,6 +523,7 @@ app.use('/api/language-description', require('./routes/languageDescriptionRoutes
 app.use('/api/algoplay', require('./routes/algoPlayRoutes'));
 app.use('/api/mentra', require('./routes/mentraRoutes'));
 app.use('/api/practice-exams', require('./routes/practiceExamRoutes'));
+app.use('/api/feature-controls', require('./routes/featureControlRoutes'));
 
 app.get('/', (req, res) => {
     res.send('QMS API is running...');

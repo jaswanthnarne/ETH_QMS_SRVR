@@ -9,6 +9,8 @@ const {
     getTargetingOptions,
     getAdminOverview,
     getAdminPracticeExamById,
+    getPracticeExamResults,
+    exportPracticeExamResultsCsv,
     createCategory,
     updateCategory,
     deleteCategory,
@@ -42,6 +44,9 @@ router.post(
 // Admin & Ops Admin Management Endpoints
 router.get('/admin/targets', protectPracticeActor, requirePracticeAdmin, getTargetingOptions);
 router.get('/admin/overview', protectPracticeActor, getAdminOverview);
+router.get('/admin/results', protectPracticeActor, getPracticeExamResults);
+router.get('/admin/results/export', protectPracticeActor, exportPracticeExamResultsCsv);
+router.get('/admin/exams/:examId/results', protectPracticeActor, getPracticeExamResults);
 router.get('/admin/exams/:id', protectPracticeActor, requirePracticeAdmin, getAdminPracticeExamById);
 
 router.post('/categories', protectPracticeActor, requirePracticeAdmin, createCategory);

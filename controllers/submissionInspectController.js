@@ -261,8 +261,8 @@ const collectUserActivityLogs = async (req, entityType, id, { category = 'all', 
 
     const [rawLogs, auditLogs, trainingLogs] = await Promise.all([
         UserActivityLog.find(logFilter).sort({ createdAt: -1 }).limit(limit).lean(),
-        category === 'all' || category === 'admin'
-            ? AuditLog.find({ userId: userDoc._id }).sort({ createdAt: -1 }).limit(60).lean()
+        ['all', 'admin', 'exam', 'practice'].includes(category)
+            ? AuditLog.find({ userId: userDoc._id }).sort({ createdAt: -1 }).limit(80).lean()
             : [],
         category === 'all' || category === 'attendance'
             ? TrainingLog.find({ trainerId: userDoc._id }).sort({ createdAt: -1 }).limit(30).lean()
@@ -284,13 +284,24 @@ const collectUserActivityLogs = async (req, entityType, id, { category = 'all', 
     }));
 
     auditLogs.forEach((al) => {
+        const targetLower = String(al.targetType || '').toLowerCase();
+        const actionUpper = String(al.action || '').toUpperCase();
+        let auditCat = 'admin';
+        if (targetLower.includes('practice') || actionUpper.includes('PRACTICE')) {
+            auditCat = 'practice';
+        } else if (targetLower.includes('exam') || targetLower.includes('question') || actionUpper.includes('EXAM') || actionUpper.includes('BANK')) {
+            auditCat = 'exam';
+        }
+        if (category !== 'all' && category !== auditCat && !(category === 'admin' && auditCat === 'admin')) {
+            return;
+        }
         unified.push({
             _id: `audit_${al._id}`,
-            category: 'admin',
+            category: auditCat,
             action: al.action,
             summary: `${al.action.replace(/_/g, ' ')} — ${al.targetType}${al.targetName ? `: ${al.targetName}` : ''}`,
             method: 'AUDIT',
-            path: `/audit/${al.targetType?.toLowerCase() || ''}`,
+            path: `/audit/${targetLower}`,
             statusCode: 200,
             ipAddress: al.ipAddress || '',
             device: summarizeDevice(al.userAgent),

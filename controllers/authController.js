@@ -93,6 +93,7 @@ const loginUser = async (req, res) => {
                 role: user.role,
                 collegeId: user.collegeId,
                 assignedColleges: user.assignedColleges,
+                canManageExams: Boolean(user.canManageExams),
                 sessionId: newSessionId,
                 token: generateToken(user._id, newSessionId)
             });

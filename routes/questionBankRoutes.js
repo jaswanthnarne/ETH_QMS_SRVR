@@ -1,7 +1,7 @@
 const express = require('express');
 const multer = require('multer');
 const router = express.Router();
-const { protect, authorize } = require('../middleware/authMiddleware');
+const { protect, authorize, requireTrainerExamAccess } = require('../middleware/authMiddleware');
 const {
     getBankCatalog,
     getCourseModules,
@@ -26,7 +26,8 @@ const upload = multer({
 });
 
 router.use(protect);
-router.use(authorize('super_admin', 'college_admin', 'ops_admin', 'ast_ops_admin', 'regional_manager', 'asst_rm'));
+router.use(authorize('super_admin', 'college_admin', 'ops_admin', 'ast_ops_admin', 'regional_manager', 'asst_rm', 'trainer'));
+router.use(requireTrainerExamAccess);
 
 // Read & Analytics
 router.get('/', getQuestions);
@@ -39,7 +40,7 @@ router.get('/template/unified', downloadUnifiedTemplate);
 router.get('/template/objective', downloadObjectiveTemplate);
 router.get('/template/programming', downloadProgrammingTemplate);
 
-// Cross-College Question Bank Import (OPS Admin & Admin)
+// Cross-College Question Bank Import (OPS Admin & Admin only)
 router.get(
     '/cross-college/preview',
     authorize('super_admin', 'college_admin', 'ops_admin', 'ast_ops_admin'),
@@ -51,21 +52,21 @@ router.post(
     importFromOtherCollege
 );
 
-// Bulk Excel Import & CRUD
+// Bulk Excel Import & CRUD (Admins + Trainers with Admin-granted canManageExams)
 router.post(
     '/import-excel',
-    authorize('super_admin', 'college_admin', 'ops_admin', 'ast_ops_admin'),
+    authorize('super_admin', 'college_admin', 'ops_admin', 'ast_ops_admin', 'trainer'),
     upload.single('file'),
     importQuestionsFromExcel
 );
 router.post(
     '/bulk-create',
-    authorize('super_admin', 'college_admin', 'ops_admin', 'ast_ops_admin'),
+    authorize('super_admin', 'college_admin', 'ops_admin', 'ast_ops_admin', 'trainer'),
     bulkCreateQuestions
 );
-router.post('/', authorize('super_admin', 'college_admin', 'ops_admin', 'ast_ops_admin'), createQuestion);
-router.put('/:id', authorize('super_admin', 'college_admin', 'ops_admin', 'ast_ops_admin'), updateQuestion);
-router.delete('/:id', authorize('super_admin', 'college_admin', 'ops_admin', 'ast_ops_admin'), deleteQuestion);
-router.post('/import-to-exam', authorize('super_admin', 'college_admin', 'ops_admin', 'ast_ops_admin'), importToExam);
+router.post('/', authorize('super_admin', 'college_admin', 'ops_admin', 'ast_ops_admin', 'trainer'), createQuestion);
+router.put('/:id', authorize('super_admin', 'college_admin', 'ops_admin', 'ast_ops_admin', 'trainer'), updateQuestion);
+router.delete('/:id', authorize('super_admin', 'college_admin', 'ops_admin', 'ast_ops_admin', 'trainer'), deleteQuestion);
+router.post('/import-to-exam', authorize('super_admin', 'college_admin', 'ops_admin', 'ast_ops_admin', 'trainer'), importToExam);
 
 module.exports = router;

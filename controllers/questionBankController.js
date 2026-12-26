@@ -21,6 +21,33 @@ const CATEGORY_TYPE_MAP = {
     coding: ['coding']
 };
 
+const DEFAULT_BANK_NAME = 'Default Question Bank';
+
+const normalizeBankName = (val) => {
+    const trimmed = String(val || '').trim();
+    return trimmed || DEFAULT_BANK_NAME;
+};
+
+const applyBankNameFilter = (matchObj, rawBankName) => {
+    const bn = String(rawBankName || '').trim();
+    if (!bn || bn === 'all') return;
+    if (bn === DEFAULT_BANK_NAME) {
+        matchObj.$and = [
+            ...(Array.isArray(matchObj.$and) ? matchObj.$and : []),
+            {
+                $or: [
+                    { bankName: DEFAULT_BANK_NAME },
+                    { bankName: { $exists: false } },
+                    { bankName: null },
+                    { bankName: '' }
+                ]
+            }
+        ];
+    } else {
+        matchObj.bankName = bn;
+    }
+};
+
 const toObjectId = (val) => {
     if (!val) return null;
     try {
@@ -28,6 +55,31 @@ const toObjectId = (val) => {
     } catch {
         return null;
     }
+};
+
+const getTrainerCollegeIds = (user) => {
+    if (!user || user.role !== 'trainer') return [];
+    const ids = new Set();
+    if (user.collegeId) ids.add(String(user.collegeId));
+    if (Array.isArray(user.assignedColleges)) {
+        user.assignedColleges.forEach((c) => {
+            if (c) ids.add(String(c._id || c));
+        });
+    }
+    return [...ids];
+};
+
+const resolveScopedCollegeForWrite = (user, requestedCollegeId) => {
+    if (user.role === 'college_admin') return user.collegeId;
+    if (user.role === 'trainer') {
+        const allowed = getTrainerCollegeIds(user);
+        if (allowed.length === 0) return requestedCollegeId || null;
+        if (requestedCollegeId && allowed.includes(String(requestedCollegeId))) {
+            return requestedCollegeId;
+        }
+        return allowed[0];
+    }
+    return requestedCollegeId || user.collegeId || null;
 };
 
 const sanitizeCodingDetails = (raw = {}) => {
@@ -136,6 +188,17 @@ exports.getBankCatalog = async (req, res) => {
         if (req.user.role === 'college_admin' && req.user.collegeId) {
             match.collegeId = toObjectId(req.user.collegeId);
             scopedCollege = await College.findById(req.user.collegeId).select('name code').lean();
+        } else if (req.user.role === 'trainer') {
+            const allowed = getTrainerCollegeIds(req.user);
+            if (req.query.collegeId && allowed.includes(String(req.query.collegeId))) {
+                match.collegeId = toObjectId(req.query.collegeId);
+                scopedCollege = await College.findById(req.query.collegeId).select('name code').lean();
+            } else if (allowed.length === 1) {
+                match.collegeId = toObjectId(allowed[0]);
+                scopedCollege = await College.findById(allowed[0]).select('name code').lean();
+            } else if (allowed.length > 1) {
+                match.collegeId = { $in: allowed.map(toObjectId).filter(Boolean) };
+            }
         } else if (req.query.collegeId) {
             const cid = toObjectId(req.query.collegeId);
             if (cid) {
@@ -144,12 +207,26 @@ exports.getBankCatalog = async (req, res) => {
             }
         }
 
-        // Aggregate existing QuestionBank counts by (collegeId, courseId)
-        const grouped = await QuestionBank.aggregate([
+        // Aggregate existing QuestionBank counts by (collegeId, courseId, bankName)
+        const groupedByBank = await QuestionBank.aggregate([
             { $match: match },
             {
+                $project: {
+                    collegeId: 1,
+                    courseId: 1,
+                    type: 1,
+                    resolvedBankName: {
+                        $cond: [
+                            { $or: [{ $eq: ['$bankName', null] }, { $eq: ['$bankName', ''] }, { $not: ['$bankName'] }] },
+                            DEFAULT_BANK_NAME,
+                            '$bankName'
+                        ]
+                    }
+                }
+            },
+            {
                 $group: {
-                    _id: { collegeId: '$collegeId', courseId: '$courseId' },
+                    _id: { collegeId: '$collegeId', courseId: '$courseId', bankName: '$resolvedBankName' },
                     totalQuestions: { $sum: 1 },
                     codingCount: { $sum: { $cond: [{ $eq: ['$type', 'coding'] }, 1, 0] } }
                 }
@@ -157,13 +234,27 @@ exports.getBankCatalog = async (req, res) => {
         ]);
 
         const countByKey = new Map();
-        for (const row of grouped) {
+        const banksByCourseKey = new Map();
+        for (const row of groupedByBank) {
             const cKey = `${String(row._id?.collegeId || '')}:${String(row._id?.courseId || '')}`;
+            const tot = row.totalQuestions || 0;
+            const cod = row.codingCount || 0;
+            const obj = Math.max(0, tot - cod);
+            const prev = countByKey.get(cKey) || { totalQuestions: 0, codingCount: 0, objectiveCount: 0 };
             countByKey.set(cKey, {
-                totalQuestions: row.totalQuestions || 0,
-                codingCount: row.codingCount || 0,
-                objectiveCount: Math.max(0, (row.totalQuestions || 0) - (row.codingCount || 0))
+                totalQuestions: prev.totalQuestions + tot,
+                codingCount: prev.codingCount + cod,
+                objectiveCount: prev.objectiveCount + obj
             });
+
+            const list = banksByCourseKey.get(cKey) || [];
+            list.push({
+                bankName: row._id?.bankName || DEFAULT_BANK_NAME,
+                totalQuestions: tot,
+                objectiveCount: obj,
+                codingCount: cod
+            });
+            banksByCourseKey.set(cKey, list);
         }
 
         // Also include courses in the scoped college (or all courses) so admins see every available course bank
@@ -177,11 +268,15 @@ exports.getBankCatalog = async (req, res) => {
         const items = courses.map((cr) => {
             const colObj = cr.collegeId && typeof cr.collegeId === 'object' ? cr.collegeId : null;
             const colIdStr = colObj ? String(colObj._id) : String(cr.collegeId || '');
-            const stats = countByKey.get(`${colIdStr}:${String(cr._id)}`) || {
+            const cKey = `${colIdStr}:${String(cr._id)}`;
+            const stats = countByKey.get(cKey) || {
                 totalQuestions: 0,
                 codingCount: 0,
                 objectiveCount: 0
             };
+            const banks = (banksByCourseKey.get(cKey) || []).sort(
+                (a, b) => b.totalQuestions - a.totalQuestions || a.bankName.localeCompare(b.bankName)
+            );
             const collegeCode = colObj?.code || scopedCollege?.code || '';
             const collegeName = colObj?.name || scopedCollege?.name || '';
             return {
@@ -197,7 +292,8 @@ exports.getBankCatalog = async (req, res) => {
                     : `${cr.name}${cr.code ? ` (${cr.code})` : ''}`,
                 totalQuestions: stats.totalQuestions,
                 objectiveCount: stats.objectiveCount,
-                codingCount: stats.codingCount
+                codingCount: stats.codingCount,
+                banks
             };
         });
 
@@ -243,23 +339,66 @@ exports.getCourseModules = async (req, res) => {
         const match = { courseId: course._id };
         if (req.user.role === 'college_admin' && req.user.collegeId) {
             match.collegeId = toObjectId(req.user.collegeId);
+        } else if (req.user.role === 'trainer') {
+            const trainerCollegeIds = getTrainerCollegeIds(req.user).map(toObjectId).filter(Boolean);
+            const requestedCid = req.query.collegeId ? toObjectId(req.query.collegeId) : null;
+            if (requestedCid && trainerCollegeIds.some((id) => String(id) === String(requestedCid))) {
+                match.collegeId = requestedCid;
+            } else if (trainerCollegeIds.length > 0) {
+                match.collegeId = { $in: trainerCollegeIds };
+            }
         } else if (req.query.collegeId) {
             const cid = toObjectId(req.query.collegeId);
             if (cid) match.collegeId = cid;
         }
 
-        const countsAgg = await QuestionBank.aggregate([
-            { $match: match },
-            {
-                $group: {
-                    _id: '$moduleNumber',
-                    count: { $sum: 1 },
-                    codingCount: {
-                        $sum: { $cond: [{ $eq: ['$type', 'coding'] }, 1, 0] }
+        const bankScopeMatch = { ...match };
+        applyBankNameFilter(match, req.query.bankName);
+
+        const [countsAgg, banksAgg] = await Promise.all([
+            QuestionBank.aggregate([
+                { $match: match },
+                {
+                    $group: {
+                        _id: '$moduleNumber',
+                        count: { $sum: 1 },
+                        codingCount: {
+                            $sum: { $cond: [{ $eq: ['$type', 'coding'] }, 1, 0] }
+                        }
                     }
                 }
-            }
+            ]),
+            QuestionBank.aggregate([
+                { $match: bankScopeMatch },
+                {
+                    $project: {
+                        type: 1,
+                        resolvedBankName: {
+                            $cond: [
+                                { $or: [{ $eq: ['$bankName', null] }, { $eq: ['$bankName', ''] }, { $not: ['$bankName'] }] },
+                                DEFAULT_BANK_NAME,
+                                '$bankName'
+                            ]
+                        }
+                    }
+                },
+                {
+                    $group: {
+                        _id: '$resolvedBankName',
+                        totalQuestions: { $sum: 1 },
+                        codingCount: { $sum: { $cond: [{ $eq: ['$type', 'coding'] }, 1, 0] } }
+                    }
+                },
+                { $sort: { totalQuestions: -1, _id: 1 } }
+            ])
         ]);
+
+        const availableBanks = banksAgg.map((b) => ({
+            bankName: b._id || DEFAULT_BANK_NAME,
+            totalQuestions: b.totalQuestions || 0,
+            codingCount: b.codingCount || 0,
+            objectiveCount: Math.max(0, (b.totalQuestions || 0) - (b.codingCount || 0))
+        }));
         const countMap = new Map(
             countsAgg.map((r) => [
                 Number(r._id || 1),
@@ -303,7 +442,8 @@ exports.getCourseModules = async (req, res) => {
                 courseName: course.name,
                 courseCode: course.code,
                 modulesCount: count,
-                modules
+                modules,
+                availableBanks
             }
         });
     } catch (error) {
@@ -317,6 +457,7 @@ exports.getQuestions = async (req, res) => {
         const {
             collegeId,
             courseId,
+            bankName,
             moduleNumber,
             modules,
             category,
@@ -336,6 +477,13 @@ exports.getQuestions = async (req, res) => {
         // College scoping
         if (req.user.role === 'college_admin') {
             baseFilter.collegeId = toObjectId(req.user.collegeId);
+        } else if (req.user.role === 'trainer') {
+            const allowed = getTrainerCollegeIds(req.user);
+            if (collegeId && allowed.includes(String(collegeId))) {
+                baseFilter.collegeId = toObjectId(collegeId);
+            } else if (allowed.length > 0) {
+                baseFilter.collegeId = { $in: allowed.map(toObjectId).filter(Boolean) };
+            }
         } else if (collegeId) {
             const cid = toObjectId(collegeId);
             if (cid) baseFilter.collegeId = cid;
@@ -345,6 +493,9 @@ exports.getQuestions = async (req, res) => {
             const crId = toObjectId(courseId);
             if (crId) baseFilter.courseId = crId;
         }
+
+        const bankListMatch = { ...baseFilter };
+        applyBankNameFilter(baseFilter, bankName);
         if (modules && modules !== 'all') {
             const parsedMods = String(modules)
                 .split(',')
@@ -364,11 +515,17 @@ exports.getQuestions = async (req, res) => {
         if (difficulty) baseFilter.difficulty = difficulty;
         if (bloomsLevel) baseFilter.bloomsLevel = bloomsLevel;
         if (search) {
-            baseFilter.$or = [
-                { text: { $regex: search, $options: 'i' } },
-                { 'codingDetails.title': { $regex: search, $options: 'i' } },
-                { topic: { $regex: search, $options: 'i' } },
-                { subject: { $regex: search, $options: 'i' } }
+            baseFilter.$and = [
+                ...(Array.isArray(baseFilter.$and) ? baseFilter.$and : []),
+                {
+                    $or: [
+                        { text: { $regex: search, $options: 'i' } },
+                        { bankName: { $regex: search, $options: 'i' } },
+                        { 'codingDetails.title': { $regex: search, $options: 'i' } },
+                        { topic: { $regex: search, $options: 'i' } },
+                        { subject: { $regex: search, $options: 'i' } }
+                    ]
+                }
             ];
         }
 
@@ -408,7 +565,7 @@ exports.getQuestions = async (req, res) => {
         const limitNum = Math.min(250, Math.max(1, parseInt(limit, 10) || 20));
         const skip = (pageNum - 1) * limitNum;
 
-        const [questions, totalCount, typeBreakdown, subjects, topics] = await Promise.all([
+        const [questions, totalCount, typeBreakdown, subjects, topics, banksAgg] = await Promise.all([
             QuestionBank.find(queryFilter)
                 .populate('collegeId', 'name code')
                 .populate('courseId', 'name code modulesCount')
@@ -424,8 +581,38 @@ exports.getQuestions = async (req, res) => {
                 { $group: { _id: '$type', count: { $sum: 1 } } }
             ]),
             QuestionBank.distinct('subject', baseFilter.collegeId ? { collegeId: baseFilter.collegeId } : {}),
-            QuestionBank.distinct('topic', baseFilter.collegeId ? { collegeId: baseFilter.collegeId } : {})
+            QuestionBank.distinct('topic', baseFilter.collegeId ? { collegeId: baseFilter.collegeId } : {}),
+            QuestionBank.aggregate([
+                { $match: bankListMatch },
+                {
+                    $project: {
+                        type: 1,
+                        resolvedBankName: {
+                            $cond: [
+                                { $or: [{ $eq: ['$bankName', null] }, { $eq: ['$bankName', ''] }, { $not: ['$bankName'] }] },
+                                DEFAULT_BANK_NAME,
+                                '$bankName'
+                            ]
+                        }
+                    }
+                },
+                {
+                    $group: {
+                        _id: '$resolvedBankName',
+                        totalQuestions: { $sum: 1 },
+                        codingCount: { $sum: { $cond: [{ $eq: ['$type', 'coding'] }, 1, 0] } }
+                    }
+                },
+                { $sort: { totalQuestions: -1, _id: 1 } }
+            ])
         ]);
+
+        const availableBanks = banksAgg.map((b) => ({
+            bankName: b._id || DEFAULT_BANK_NAME,
+            totalQuestions: b.totalQuestions || 0,
+            codingCount: b.codingCount || 0,
+            objectiveCount: Math.max(0, (b.totalQuestions || 0) - (b.codingCount || 0))
+        }));
 
         const rawTypeMap = new Map(typeBreakdown.map((r) => [r._id, r.count]));
         const sumTypes = (arr) => arr.reduce((acc, t) => acc + (rawTypeMap.get(t) || 0), 0);
@@ -445,11 +632,12 @@ exports.getQuestions = async (req, res) => {
             totalCount,
             totalPages: Math.max(1, Math.ceil(totalCount / limitNum)),
             currentPage: pageNum,
-            data: questions,
+            data: questions.map((q) => ({ ...q, bankName: normalizeBankName(q.bankName) })),
             categoryCounts,
             filters: {
                 subjects: subjects.filter(Boolean),
-                topics: topics.filter(Boolean)
+                topics: topics.filter(Boolean),
+                banks: availableBanks
             }
         });
     } catch (error) {
@@ -462,6 +650,7 @@ exports.createQuestion = async (req, res) => {
     try {
         const {
             courseId,
+            bankName,
             moduleNumber = 1,
             moduleName,
             subject,
@@ -472,9 +661,7 @@ exports.createQuestion = async (req, res) => {
             imageUrl
         } = req.body;
 
-        const collegeId = req.user.role === 'college_admin'
-            ? req.user.collegeId
-            : (req.body.collegeId || req.user.collegeId);
+        const collegeId = resolveScopedCollegeForWrite(req.user, req.body.collegeId);
 
         if (!collegeId) return res.status(400).json({ success: false, error: 'Please select a college first.' });
         if (!courseId) return res.status(400).json({ success: false, error: 'Course is required.' });
@@ -492,6 +679,7 @@ exports.createQuestion = async (req, res) => {
         const question = await QuestionBank.create({
             collegeId,
             courseId,
+            bankName: normalizeBankName(bankName),
             moduleNumber: modNum,
             moduleName: moduleName || `Module ${modNum}`,
             subject: (subject || '').trim() || course.name || `Module ${modNum}`,
@@ -526,11 +714,20 @@ exports.updateQuestion = async (req, res) => {
         if (req.user.role === 'college_admin' && existing.collegeId?.toString() !== req.user.collegeId?.toString()) {
             return res.status(403).json({ success: false, error: 'Not authorized to edit another college question' });
         }
+        if (req.user.role === 'trainer') {
+            const allowed = getTrainerCollegeIds(req.user);
+            if (allowed.length > 0 && !allowed.includes(existing.collegeId?.toString())) {
+                return res.status(403).json({ success: false, error: 'Not authorized to edit another college question' });
+            }
+        }
 
         const normalized = buildNormalizedQuestionFields(req.body);
         const modNum = Math.max(1, parseInt(req.body.moduleNumber || existing.moduleNumber, 10) || 1);
 
         existing.courseId = req.body.courseId || existing.courseId;
+        if (req.body.bankName !== undefined) {
+            existing.bankName = normalizeBankName(req.body.bankName);
+        }
         existing.moduleNumber = modNum;
         existing.moduleName = req.body.moduleName || `Module ${modNum}`;
         existing.subject = req.body.subject !== undefined ? String(req.body.subject).trim() : existing.subject;
@@ -562,6 +759,12 @@ exports.deleteQuestion = async (req, res) => {
 
         if (req.user.role === 'college_admin' && question.collegeId?.toString() !== req.user.collegeId?.toString()) {
             return res.status(403).json({ success: false, error: 'Not authorized to delete another college question' });
+        }
+        if (req.user.role === 'trainer') {
+            const allowed = getTrainerCollegeIds(req.user);
+            if (allowed.length > 0 && !allowed.includes(question.collegeId?.toString())) {
+                return res.status(403).json({ success: false, error: 'Not authorized to delete another college question' });
+            }
         }
 
         await logAudit(req, 'DELETE_BANK_QUESTION', 'QuestionBank', question._id, question.text.substring(0, 50));
@@ -623,10 +826,9 @@ exports.downloadUnifiedTemplate = async (req, res) => {
 // Create multiple questions across ALL modules of a course in one save (Objective + Programming)
 exports.bulkCreateQuestions = async (req, res) => {
     try {
-        const { courseId, questions } = req.body || {};
-        const collegeId = req.user.role === 'college_admin'
-            ? req.user.collegeId
-            : (req.body?.collegeId || req.user.collegeId);
+        const { courseId, bankName, questions } = req.body || {};
+        const resolvedBankName = normalizeBankName(bankName);
+        const collegeId = resolveScopedCollegeForWrite(req.user, req.body?.collegeId);
 
         if (!collegeId) return res.status(400).json({ success: false, error: 'Target college is required.' });
         if (!courseId) return res.status(400).json({ success: false, error: 'Course is required.' });
@@ -651,6 +853,7 @@ exports.bulkCreateQuestions = async (req, res) => {
             docs.push({
                 collegeId,
                 courseId,
+                bankName: normalizeBankName(raw.bankName || resolvedBankName),
                 moduleNumber: modNum,
                 moduleName: raw.moduleName || `Module ${modNum}`,
                 subject: (raw.subject || '').trim() || course.name,
@@ -759,9 +962,8 @@ exports.importQuestionsFromExcel = async (req, res) => {
 
         const importKind = (req.body.importKind || 'objective').toLowerCase();
         const courseId = req.body.courseId;
-        const collegeId = req.user.role === 'college_admin'
-            ? req.user.collegeId
-            : (req.body.collegeId || req.user.collegeId);
+        const resolvedBankName = normalizeBankName(req.body.bankName);
+        const collegeId = resolveScopedCollegeForWrite(req.user, req.body.collegeId);
         const defaultModuleNumber = Math.max(1, parseInt(req.body.defaultModuleNumber || '1', 10) || 1);
 
         if (!collegeId) return res.status(400).json({ success: false, error: 'Target college is required.' });
@@ -787,6 +989,7 @@ exports.importQuestionsFromExcel = async (req, res) => {
         const docsToInsert = parsed.map((q) => ({
             collegeId,
             courseId,
+            bankName: normalizeBankName(q.bankName || resolvedBankName),
             subject: course.name,
             bloomsLevel: 'apply',
             createdBy: req.user._id,
@@ -926,10 +1129,12 @@ exports.importFromOtherCollege = async (req, res) => {
             sourceCollegeId,
             targetCollegeId: reqTargetCollegeId,
             targetCourseId,
+            targetBankName,
             targetModuleNumber,
             questionIds,
             importAllMatching = false,
             courseId,
+            bankName,
             moduleNumber,
             category
         } = req.body || {};
@@ -957,6 +1162,7 @@ exports.importFromOtherCollege = async (req, res) => {
         } else if (importAllMatching) {
             const filter = { collegeId: toObjectId(sourceCollegeId) };
             if (courseId) filter.courseId = toObjectId(courseId);
+            applyBankNameFilter(filter, bankName);
             if (moduleNumber && moduleNumber !== 'all') filter.moduleNumber = parseInt(moduleNumber, 10);
             if (category && category !== 'all' && CATEGORY_TYPE_MAP[category]) {
                 filter.type = { $in: CATEGORY_TYPE_MAP[category] };
@@ -991,6 +1197,7 @@ exports.importFromOtherCollege = async (req, res) => {
             clonedDocs.push({
                 collegeId: targetCollegeId,
                 courseId: targetCourseId || sq.courseId,
+                bankName: normalizeBankName(targetBankName || sq.bankName),
                 moduleNumber: finalModNum,
                 moduleName: overrideMod ? `Module ${finalModNum}` : (sq.moduleName || `Module ${finalModNum}`),
                 subject: sq.subject || '',
@@ -1094,6 +1301,14 @@ exports.getBankStats = async (req, res) => {
         const filter = {};
         if (req.user.role === 'college_admin') {
             filter.collegeId = toObjectId(req.user.collegeId);
+        } else if (req.user.role === 'trainer') {
+            const trainerCollegeIds = getTrainerCollegeIds(req.user).map(toObjectId).filter(Boolean);
+            const requestedCid = req.query.collegeId ? toObjectId(req.query.collegeId) : null;
+            if (requestedCid && trainerCollegeIds.some((id) => String(id) === String(requestedCid))) {
+                filter.collegeId = requestedCid;
+            } else if (trainerCollegeIds.length > 0) {
+                filter.collegeId = { $in: trainerCollegeIds };
+            }
         } else if (req.query.collegeId) {
             const cid = toObjectId(req.query.collegeId);
             if (cid) filter.collegeId = cid;
