@@ -524,6 +524,7 @@ app.use('/api/algoplay', require('./routes/algoPlayRoutes'));
 app.use('/api/mentra', require('./routes/mentraRoutes'));
 app.use('/api/practice-exams', require('./routes/practiceExamRoutes'));
 app.use('/api/feature-controls', require('./routes/featureControlRoutes'));
+app.use('/api/sql-lab', require('./routes/sqlLabRoutes'));
 
 app.get('/', (req, res) => {
     res.send('QMS API is running...');

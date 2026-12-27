@@ -98,6 +98,14 @@ const FEATURE_CATALOG = [
         defaultEnabled: true
     },
     {
+        key: 'sql_lab',
+        label: 'SQL Lab',
+        description: 'Interactive PostgreSQL playground, animated query visualizer, lessons, practice bank, and SQL assignments.',
+        portal: 'student',
+        group: 'Learning',
+        defaultEnabled: true
+    },
+    {
         key: 'blogs',
         label: 'Blogs',
         description: 'Technical articles, placement tips, and campus blog posts.',
@@ -167,6 +175,14 @@ const FEATURE_CATALOG = [
         key: 'trainer_practice_exams',
         label: 'Practice Exams (Trainer)',
         description: 'View practice exams & inspect batch students’ practice results.',
+        portal: 'trainer',
+        group: 'Assessments & Operations',
+        defaultEnabled: true
+    },
+    {
+        key: 'trainer_sql_lab',
+        label: 'SQL Lab (Trainer)',
+        description: 'Create SQL assignments, grade submissions, and track batch SQL Lab analytics.',
         portal: 'trainer',
         group: 'Assessments & Operations',
         defaultEnabled: true

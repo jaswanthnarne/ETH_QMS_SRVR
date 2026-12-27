@@ -67,6 +67,10 @@ exports.importStudents = async (req, res) => {
         }
 
         const { batchId } = req.params;
+        const rawDefaultPassword = (req.body?.defaultPassword || '').toString().trim();
+        if (rawDefaultPassword && rawDefaultPassword.length < 4) {
+            return res.status(400).json({ success: false, error: 'Default first-login password must be at least 4 characters long' });
+        }
 
         // Verify the batch exists
         const batch = await Batch.findById(batchId);
@@ -107,6 +111,7 @@ exports.importStudents = async (req, res) => {
             const division = row.getCell(7).value?.toString()?.trim();
             const cgpa = parseFloat(row.getCell(8).value?.toString()?.trim() || '0');
             const backlogs = parseInt(row.getCell(9).value?.toString()?.trim() || '0');
+            const rowPassword = row.getCell(10).value?.toString()?.trim() || '';
 
             if (!name) {
                 results.errors.push({ row: rowNumber, error: 'Student name is required' });
@@ -117,7 +122,7 @@ exports.importStudents = async (req, res) => {
                 return;
             }
 
-            rows.push({ name, usn, mobile, email, semester, department, division, cgpa, backlogs, rowNumber });
+            rows.push({ name, usn, mobile, email, semester, department, division, cgpa, backlogs, password: rowPassword, rowNumber });
         });
 
         // Process each row
@@ -138,6 +143,7 @@ exports.importStudents = async (req, res) => {
                     results.skipped++;
                 } else {
                     // Create new student
+                    const initialPassword = row.password || rawDefaultPassword || undefined;
                     await Student.create({
                         batchId,
                         collegeId: batch.collegeId,
@@ -149,7 +155,8 @@ exports.importStudents = async (req, res) => {
                         department: row.department,
                         division: row.division,
                         cgpa: row.cgpa || 0,
-                        backlogs: row.backlogs || 0
+                        backlogs: row.backlogs || 0,
+                        ...(initialPassword ? { password: initialPassword } : {})
                     });
                     results.created++;
                 }
@@ -186,6 +193,10 @@ exports.parseStudentsExcel = async (req, res) => {
         }
 
         const { batchId } = req.params;
+        const rawDefaultPassword = (req.body?.defaultPassword || '').toString().trim();
+        if (rawDefaultPassword && rawDefaultPassword.length < 4) {
+            return res.status(400).json({ success: false, error: 'Default first-login password must be at least 4 characters long' });
+        }
 
         // Verify the batch exists
         const batch = await Batch.findById(batchId);
@@ -227,6 +238,7 @@ exports.parseStudentsExcel = async (req, res) => {
             const division = row.getCell(7).value?.toString()?.trim() || '';
             const cgpa = parseFloat(row.getCell(8).value?.toString()?.trim() || '0');
             const backlogs = parseInt(row.getCell(9).value?.toString()?.trim() || '0');
+            const password = row.getCell(10).value?.toString()?.trim() || '';
 
             if (usn) {
                 if (usns.has(usn)) {
@@ -245,6 +257,7 @@ exports.parseStudentsExcel = async (req, res) => {
                 division,
                 cgpa,
                 backlogs,
+                password,
                 rowNumber
             });
         });
@@ -291,6 +304,7 @@ exports.parseStudentsExcel = async (req, res) => {
                 division: row.division,
                 cgpa: row.cgpa || 0,
                 backlogs: row.backlogs || 0,
+                password: row.password || '',
                 error,
                 originalUsn: row.usn,
                 originalError
@@ -312,10 +326,19 @@ exports.parseStudentsExcel = async (req, res) => {
 exports.importStudentsList = async (req, res) => {
     try {
         const { batchId } = req.params;
-        const { students } = req.body;
+        const { students, defaultPassword } = req.body;
 
         if (!Array.isArray(students)) {
             return res.status(400).json({ success: false, error: 'Students list must be an array' });
+        }
+
+        const trimmedDefaultPassword = (defaultPassword || '').toString().trim();
+        const allHaveRowPassword = students.length > 0 && students.every(s => (s.password || '').toString().trim().length >= 4);
+        if (!allHaveRowPassword && trimmedDefaultPassword.length < 4) {
+            return res.status(400).json({
+                success: false,
+                error: 'Please set a First-Login Default Password (minimum 4 characters) for the imported students.'
+            });
         }
 
         // Verify the batch exists
@@ -353,6 +376,9 @@ exports.importStudentsList = async (req, res) => {
                     continue;
                 }
 
+                const rowPassword = (stud.password || '').toString().trim();
+                const initialPassword = rowPassword.length >= 4 ? rowPassword : trimmedDefaultPassword;
+
                 await Student.create({
                     batchId,
                     collegeId: batch.collegeId,
@@ -364,7 +390,8 @@ exports.importStudentsList = async (req, res) => {
                     department: stud.department ? stud.department.trim() : undefined,
                     division: stud.division ? stud.division.trim() : undefined,
                     cgpa: parseFloat(stud.cgpa || 0),
-                    backlogs: parseInt(stud.backlogs || 0)
+                    backlogs: parseInt(stud.backlogs || 0),
+                    ...(initialPassword ? { password: initialPassword } : {})
                 });
 
                 results.created++;
@@ -380,7 +407,7 @@ exports.importStudentsList = async (req, res) => {
         await batch.save();
 
         await logAudit(req, 'IMPORT_STUDENTS_LIST', 'Batch', batch._id, batch.batchName,
-            { created: results.created, skipped: results.skipped });
+            { created: results.created, skipped: results.skipped, customDefaultPasswordSet: Boolean(trimmedDefaultPassword) });
 
         res.json({
             success: true,
@@ -410,7 +437,8 @@ exports.downloadTemplate = async (req, res) => {
             { header: 'Department', key: 'department', width: 20 },
             { header: 'Division', key: 'division', width: 10 },
             { header: 'CGPA', key: 'cgpa', width: 10 },
-            { header: 'Backlogs', key: 'backlogs', width: 10 }
+            { header: 'Backlogs', key: 'backlogs', width: 10 },
+            { header: 'Password (Optional)', key: 'password', width: 22 }
         ];
 
         // Style header row
@@ -540,10 +568,15 @@ exports.createStudent = async (req, res) => {
             }
         }
 
-        const { name, usn, mobile, email, semester, department, division, cgpa, backlogs } = req.body;
+        const { name, usn, mobile, email, semester, department, division, cgpa, backlogs, password } = req.body;
 
         if (!name || !usn) {
             return res.status(400).json({ success: false, error: 'Name and USN are required' });
+        }
+
+        const trimmedPassword = (password || '').toString().trim();
+        if (trimmedPassword && trimmedPassword.length < 4) {
+            return res.status(400).json({ success: false, error: 'Initial password must be at least 4 characters long' });
         }
 
         // Check if USN exists
@@ -563,7 +596,8 @@ exports.createStudent = async (req, res) => {
             department,
             division,
             cgpa: cgpa || 0,
-            backlogs: backlogs || 0
+            backlogs: backlogs || 0,
+            ...(trimmedPassword ? { password: trimmedPassword } : {})
         });
 
         // Update student count
